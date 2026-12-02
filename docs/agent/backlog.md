@@ -37,6 +37,39 @@ and verified in one run. Update status with the date and commit hash.
 
 ## P0 — daily pipeline and reliability
 
+
+### AIHF-024 — Daily continuous paper trading and decision reporting
+Status: open (high priority; requested 2026-11-23).
+Goal: provide continuous paper trading alongside historical backtesting. On each
+US market trading day, acquire the latest available market data, continue an
+existing simulated account using its prior cash and positions, and show the
+day's simulated transactions and decision reasons in the Web UI. No real orders.
+
+Scope and acceptance:
+- Reuse carried-book continuation, market-data cache, cycle audit and Web views
+  where appropriate. Define account initialization and selection of the last
+  successfully completed parent.
+- Design an opt-in scheduled workflow for data, preflight and continuation, with
+  exchange calendar, timezone, data readiness, missed sessions, safe retries and
+  idempotency. Prevent duplicate runs or trades. Expose completed, market-closed,
+  waiting-for-data and failed states. Do not enable a timer without the user's
+  explicit authorization, as required by the existing repository policy.
+- Show daily account value, cash, positions, orders/fills and buy/sell decision
+  reasons, with historical date navigation. Explain no-trade outcomes where
+  supported by recorded evidence; do not fabricate a rationale.
+- Distinguish signal, execution and valuation dates; preserve point-in-time data
+  and T signal / T+1 open execution. Surface unavailable or incomplete data.
+- Split work into small reviewable increments with tests for calendar, missed
+  runs, retries, account continuity and audit visibility. Describe dependencies
+  on interrupted-run resume (AIHF-019) where needed; continuing a completed run
+  differs from resuming a failed run. Document remaining gaps.
+
+Priority: P0, above open P2 items. This is a multi-session feature: start with a
+concrete design and split into one-run tasks; do not try to finish the entire
+feature in one autonomous run. Beginner-oriented terminology and immediate
+implementation are not required. This request does not authorize enabling a timer.
+
+
 ### AIHF-001 — Daily data + simulation pipeline
 Status: done (2026-11-05, `17b97a0`; verified with AAPL/MSFT/SPY, sim #12 direct and sim #13 via Sub2API). Scheduled timer disabled by design; kept as a manual tool behind `scripts/aihf_ops.py`.
 Goal: implement `scripts/daily-pipeline.py` that syncs/pulls US prices for the
