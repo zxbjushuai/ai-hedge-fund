@@ -11,6 +11,8 @@ and verified in one run. Update status with the date and commit hash.
 - `backtest` = historical range for strategy optimization.
 - `cumulative` = interim continuous window from a fixed start (recomputed).
 - `continue` = carried-book daily paper trading from a completed parent run.
+  Continuation submissions carry a persisted idempotency key; retries return
+  the existing child instead of creating a duplicate.
 - `scripts/daily-pipeline.py` is a legacy/manual rolling-window tool (independent
   runs); it is not scheduled.
 - Backend startup fails stale `pending` and `running` simulations, converts
@@ -39,7 +41,8 @@ and verified in one run. Update status with the date and commit hash.
 
 
 ### AIHF-024 — Daily continuous paper trading and decision reporting
-Status: open (high priority; requested 2026-11-23).
+Status: open — increment 1 done (2026-12-03, `d35f974`): duplicate-safe
+idempotent continuation. Remaining increments below; still high priority.
 Goal: provide continuous paper trading alongside historical backtesting. On each
 US market trading day, acquire the latest available market data, continue an
 existing simulated account using its prior cash and positions, and show the
@@ -68,6 +71,23 @@ Priority: P0, above open P2 items. This is a multi-session feature: start with a
 concrete design and split into one-run tasks; do not try to finish the entire
 feature in one autonomous run. Beginner-oriented terminology and immediate
 implementation are not required. This request does not authorize enabling a timer.
+
+Progress:
+- [x] Increment 1 — idempotent continuation (`d35f974`): optional
+  `idempotency_key` on simulation submission, additive unique index, replay
+  endpoint, race-safe route, and deterministic `aihf_ops.py continue` keys.
+  Retries replay the covering run even after the chain advances or changes
+  connection/model; cancelled replays return immediately. OpenSpec:
+  `openspec/changes/idempotent-daily-continuation/`.
+- [ ] Increment 2 — paper-session planner: exchange calendar, signal, execution
+  and valuation dates, latest completed parent, missing/stale data, and
+  market-closed states.
+- [ ] Increment 3 — opt-in scheduled workflow: one session per date, retry
+  policy and locking; no timer without explicit operator authorization.
+- [ ] Increment 4 — daily Web reporting: account value, cash, positions, fills,
+  and recorded buy/sell/no-trade reasons with date navigation.
+- [ ] Increment 5 — hardening: missed sessions, interrupted-run resume
+  (AIHF-019), and end-to-end acceptance evidence.
 
 
 ### AIHF-001 — Daily data + simulation pipeline
