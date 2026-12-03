@@ -15,6 +15,7 @@ import sys
 import time
 from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
@@ -253,7 +254,7 @@ def wait_sim(sim_id: int) -> dict:
             f"sim {sim_id}: {status.get('status')} " f"day {status.get('current_day')}/{status.get('total_days')}",
             flush=True,
         )
-        if status.get("status") in {"completed", "failed"}:
+        if status.get("status") in {"completed", "failed", "cancelled"}:
             return status
         time.sleep(20)
     raise TimeoutError("simulation timed out")
@@ -270,8 +271,12 @@ def run_simulation(
     concurrency: int,
     benchmark: str | None = None,
     carried_from_run_id: int | None = None,
+    idempotency_key: str | None = None,
 ) -> dict:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if idempotency_key is not None:
+        existing = lookup_idempotent_run(idempotency_key)
+        if existing is not None:
+            return replay_simulation(existing, name, idempotency_key)
     connection_id = resolve_connection(connection)
     payload = {
         "tickers": tickers,
@@ -287,6 +292,8 @@ def run_simulation(
     }
     if carried_from_run_id is not None:
         payload["carried_from_run_id"] = carried_from_run_id
+    if idempotency_key is not None:
+        payload["idempotency_key"] = idempotency_key
     preflight = api("POST", "/dashboard/sim/preflight", payload)
     print("preflight:", json.dumps(preflight, ensure_ascii=False)[:1200], flush=True)
     try:
@@ -296,6 +303,16 @@ def run_simulation(
     sim_id = run.get("sim_id")
     if isinstance(sim_id, bool) or not isinstance(sim_id, int) or sim_id <= 0:
         raise SimulationSubmissionError(f"simulation submission returned no usable run id: {run}")
+    return _monitor_simulation(sim_id, name, payload, preflight)
+
+
+def _monitor_simulation(
+    sim_id: int,
+    name: str,
+    payload: dict,
+    preflight: dict,
+) -> dict:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     try:
         status = wait_sim(sim_id)
     except Exception as exc:
@@ -323,6 +340,27 @@ def run_simulation(
             file=sys.stderr,
         )
     return record
+
+
+def lookup_idempotent_run(idempotency_key: str) -> int | None:
+    replay = api(
+        "GET",
+        f"/dashboard/sim/idempotency?key={quote(idempotency_key, safe='')}",
+    )
+    existing = replay.get("sim_id")
+    if isinstance(existing, int) and not isinstance(existing, bool) and existing > 0:
+        return existing
+    return None
+
+
+def replay_simulation(sim_id: int, name: str, idempotency_key: str) -> dict:
+    print(f"idempotent replay: sim {sim_id}", flush=True)
+    return _monitor_simulation(
+        sim_id,
+        name,
+        {"idempotency_key": idempotency_key},
+        {"replayed": True},
+    )
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -711,6 +749,89 @@ def cmd_matrix(args: argparse.Namespace) -> int:
     return 0 if all(run["status"] == "completed" for run in results) else 1
 
 
+def _continuation_idempotency_key(
+    *,
+    root_run_id: int,
+    parent_run_id: int | None = None,
+    end: date,
+    tickers: list[str],
+    benchmark: str,
+    connection: str,
+    model: str,
+) -> str:
+    material = {
+        "root_run_id": root_run_id,
+        "parent_run_id": parent_run_id,
+        "end": end.isoformat(),
+        "tickers": sorted({ticker.strip().upper() for ticker in tickers}),
+        "benchmark": benchmark.strip().upper(),
+        "connection": connection.strip(),
+        "model": model.strip(),
+    }
+    digest = hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"continue:{root_run_id}:{end.isoformat()}:{digest}"
+
+
+def _run_end_date(run: dict) -> date | None:
+    raw = run.get("end_date")
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _continuation_chain(parent: dict, runs_by_id: dict[int, dict]) -> list[dict]:
+    """Return the selected parent followed by its completed ancestors."""
+    chain = [parent]
+    current = parent
+    seen = {parent["id"]}
+    while True:
+        if "carried_from_run_id" in current:
+            parent_id = current.get("carried_from_run_id")
+            ancestor = runs_by_id.get(parent_id) if isinstance(parent_id, int) else None
+            if ancestor is None and parent_id is not None:
+                lineage = api("GET", f"/dashboard/sim/lineage/{current['id']}")
+                ancestor = lineage.get("parent")
+        else:
+            lineage = api("GET", f"/dashboard/sim/lineage/{current['id']}")
+            ancestor = lineage.get("parent")
+        if not ancestor:
+            return chain
+        ancestor_id = ancestor.get("id")
+        if (
+            not isinstance(ancestor_id, int)
+            or isinstance(ancestor_id, bool)
+            or ancestor_id <= 0
+        ):
+            return chain
+        if ancestor_id in seen:
+            raise ValueError("simulation lineage contains a cycle")
+        seen.add(ancestor_id)
+        chain.append(ancestor)
+        current = ancestor
+
+
+def _continuation_covering_run(chain: list[dict], end: date) -> dict | None:
+    """Return the chain run that was submitted with exactly this end date."""
+    return next((run for run in chain if _run_end_date(run) == end), None)
+
+
+def _is_selected_continuation(
+    existing: int,
+    selected_id: int,
+    chain_ids: set[int],
+) -> bool:
+    if existing in chain_ids:
+        return True
+    lineage = api("GET", f"/dashboard/sim/lineage/{existing}")
+    found_parent = lineage.get("parent") or {}
+    return found_parent.get("id") == selected_id
+
+
 def cmd_continue(args: argparse.Namespace) -> int:
     runs = api("GET", "/dashboard/sim/runs").get("runs", [])
     if args.from_run is not None:
@@ -729,19 +850,75 @@ def cmd_continue(args: argparse.Namespace) -> int:
         raise ValueError(f"simulation run {parent['id']} has no valuation date")
     start = date.fromisoformat(valuation_date)
     end = date.fromisoformat(args.end) if args.end else date.today()
+    runs_by_id = {
+        run["id"]: run
+        for run in runs
+        if isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool)
+    }
+    chain = _continuation_chain(parent, runs_by_id)
+    root_run_id = chain[-1]["id"]
+    chain_ids = {run["id"] for run in chain}
+    connection = args.connection or parent.get("llm_connection_name") or DEFAULT_CONNECTION
+    model = args.model or parent.get("model") or DEFAULT_MODEL
+    name = args.name or f"continue-{parent['id']}-{end.isoformat()}"
+    idempotency_key = _continuation_idempotency_key(
+        root_run_id=root_run_id,
+        parent_run_id=parent["id"],
+        end=end,
+        tickers=parent["tickers"],
+        benchmark=parent.get("benchmark") or BENCHMARK,
+        connection=connection,
+        model=model,
+    )
+    lookup_keys = [idempotency_key]
+    covering = _continuation_covering_run(chain, end)
+    if covering is not None:
+        covering_parent_id = covering.get("carried_from_run_id")
+        if (
+            isinstance(covering_parent_id, int)
+            and not isinstance(covering_parent_id, bool)
+            and covering_parent_id > 0
+        ):
+            covering_key = _continuation_idempotency_key(
+                root_run_id=root_run_id,
+                parent_run_id=covering_parent_id,
+                end=end,
+                tickers=covering.get("tickers") or parent["tickers"],
+                benchmark=covering.get("benchmark")
+                or parent.get("benchmark")
+                or BENCHMARK,
+                connection=covering.get("llm_connection_name")
+                or DEFAULT_CONNECTION,
+                model=covering.get("model") or DEFAULT_MODEL,
+            )
+            if covering_key not in lookup_keys:
+                lookup_keys.append(covering_key)
+    for candidate_key in lookup_keys:
+        existing = lookup_idempotent_run(candidate_key)
+        if existing is None:
+            continue
+        if not _is_selected_continuation(
+            existing, parent["id"], chain_ids
+        ):
+            continue
+        record = replay_simulation(existing, name, candidate_key)
+        return 0 if record["status"].get("status") == "completed" else 1
     if end <= start:
-        raise ValueError(f"continue end date must be after parent valuation date {start}")
+        raise ValueError(
+            f"continue end date must be after parent valuation date {start}"
+        )
     record = run_simulation(
         tickers=parent["tickers"],
         start=start,
         end=end,
-        name=args.name or f"continue-{parent['id']}-{end.isoformat()}",
-        connection=args.connection or parent.get("llm_connection_name") or DEFAULT_CONNECTION,
-        model=args.model or parent.get("model") or DEFAULT_MODEL,
+        name=name,
+        connection=connection,
+        model=model,
         capital=parent.get("initial_capital") or 100000,
         concurrency=args.concurrency,
         benchmark=parent.get("benchmark") or BENCHMARK,
         carried_from_run_id=parent["id"],
+        idempotency_key=idempotency_key,
     )
     return 0 if record["status"].get("status") == "completed" else 1
 

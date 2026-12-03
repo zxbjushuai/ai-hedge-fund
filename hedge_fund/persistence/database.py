@@ -56,6 +56,7 @@ def _migrate(engine) -> None:
             "persona_refresh_policy": "TEXT",
             "execution_config": "TEXT",
             "carried_from_run_id": "INTEGER",
+            "idempotency_key": "VARCHAR(128)",
         },
         "sim_nav_snapshot": {
             "benchmark_nav": "FLOAT",
@@ -89,3 +90,8 @@ def _migrate(engine) -> None:
             for name, ddl in columns.items():
                 if name not in existing:
                     conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {ddl}'))
+        if "sim_run" in tables:
+            conn.execute(text(
+                'CREATE UNIQUE INDEX IF NOT EXISTS "uq_sim_run_idempotency_key" '
+                'ON "sim_run" ("idempotency_key")'
+            ))

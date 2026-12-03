@@ -362,6 +362,7 @@ class SimRunner:
         llm_concurrency: int = 1,
         preflight_summary: dict | None = None,
         carried_from_run_id: int | None = None,
+        idempotency_key: str | None = None,
     ) -> int:
         """Create a SimRun row and return its id. Call start() to run."""
         init_db(db_path)
@@ -422,6 +423,7 @@ class SimRunner:
                 start_date=start_date,
                 end_date=end_date,
                 initial_capital=initial_capital,
+                idempotency_key=idempotency_key,
                 carried_from_run_id=carried_from_run_id,
                 status="pending",
                 total_days=len(days),
@@ -1135,6 +1137,20 @@ def list_sim_runs(db_path: str) -> list[dict]:
             select(SimRun).order_by(SimRun.created_at.desc()).limit(50)
         ).scalars().all()
         return _run_summaries(session, rows)
+    finally:
+        session.close()
+
+
+def find_sim_by_idempotency_key(db_path: str, idempotency_key: str) -> int | None:
+    """Return the run id already associated with a submission key."""
+    init_db(db_path)
+    session = get_session(db_path)
+    try:
+        return session.scalar(
+            select(SimRun.id)
+            .where(SimRun.idempotency_key == idempotency_key)
+            .limit(1)
+        )
     finally:
         session.close()
 

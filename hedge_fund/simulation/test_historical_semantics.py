@@ -126,14 +126,20 @@ def test_additive_migration_adds_nullable_benchmark_and_llm_columns(tmp_path: Pa
     assert "llm_base_url" in run_columns
     assert "persona_refresh_policy" in run_columns
     assert "carried_from_run_id" in run_columns
+    assert "idempotency_key" in run_columns
     assert "benchmark_nav" in nav_columns
     assert "positions_json" in nav_columns
     with sqlite3.connect(db) as migrated:
+        indexes = {
+            row[1]: bool(row[2])
+            for row in migrated.execute("PRAGMA index_list(sim_run)")
+        }
         tables = {
             row[0] for row in migrated.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )
         }
+    assert indexes.get("uq_sim_run_idempotency_key") is True
     assert {"sim_cycle_record", "sim_cycle_ticker_index", "sim_persona_state"} <= tables
 
 

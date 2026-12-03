@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -242,6 +242,7 @@ class SimRun(Base):
     start_date: Mapped[str] = mapped_column(String(10), nullable=False)
     end_date: Mapped[str] = mapped_column(String(10), nullable=False)
     initial_capital: Mapped[float] = mapped_column(Float, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     carried_from_run_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("sim_run.id", ondelete="SET NULL"), nullable=True, default=None,
     )
@@ -257,6 +258,10 @@ class SimRun(Base):
     execution_config: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[str] = mapped_column(
         String(26), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+    __table_args__ = (
+        Index("uq_sim_run_idempotency_key", "idempotency_key", unique=True),
     )
 
 

@@ -114,6 +114,12 @@ class UniverseUpdateRequest(BaseModel):
 class SimRunRequest(CacheFetchRequest):
     initial_capital: float = Field(gt=0)
     carried_from_run_id: int | None = Field(default=None, gt=0)
+    idempotency_key: str | None = Field(
+        default=None,
+        min_length=8,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+    )
     name: str = Field(default="", max_length=100)
     confirm_cost: bool = False
     llm_concurrency: int = Field(default=1, ge=1, le=8, strict=True)

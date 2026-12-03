@@ -1,7 +1,7 @@
 from __future__ import annotations
 import logging
 from datetime import date
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from research_app.backend.config import settings
 from .schemas import SimRunRequest, ResolvedSimulationLlm
 
@@ -199,6 +199,14 @@ def sim_run(data: SimRunRequest):
         "name": ""
     }
     """
+    from sqlalchemy.exc import IntegrityError
+    from hedge_fund.simulation.runner import SimRunner, find_sim_by_idempotency_key
+
+    if data.idempotency_key:
+        existing = find_sim_by_idempotency_key(_DB_PATH, data.idempotency_key)
+        if existing is not None:
+            return {"sim_id": existing, "status": "deduplicated"}
+
     tickers, start_date, end_date = data.tickers, data.start_date.isoformat(), data.end_date.isoformat()
     capital, name = data.initial_capital, data.name
 
@@ -214,7 +222,6 @@ def sim_run(data: SimRunRequest):
                 "message": "LLM call confirmation required",
                 **preflight,
             })
-        from hedge_fund.simulation.runner import SimRunner
         if resolved is None:
             resolved = _resolve_simulation_llm(data, required=preflight["provider"] != "none")
         llm = getattr(resolved, "client", resolved)
@@ -239,6 +246,7 @@ def sim_run(data: SimRunRequest):
                 "estimated_llm_calls", "estimate_kind", "trading_days",
             )},
             carried_from_run_id=data.carried_from_run_id,
+            idempotency_key=data.idempotency_key,
         )
         runner = SimRunner._get(sim_id)
         if runner is None:
@@ -247,6 +255,15 @@ def sim_run(data: SimRunRequest):
         return {"sim_id": sim_id, "status": "started"}
     except HTTPException:
         raise
+    except IntegrityError as exc:
+        existing = (
+            find_sim_by_idempotency_key(_DB_PATH, data.idempotency_key)
+            if data.idempotency_key else None
+        )
+        if existing is not None:
+            return {"sim_id": existing, "status": "deduplicated"}
+        logger.exception("sim run idempotency conflict")
+        raise HTTPException(status_code=409, detail="simulation submission conflict") from exc
     except Exception as e:
         logger.exception("sim run failed")
         raise HTTPException(status_code=422, detail=str(e))
@@ -265,6 +282,17 @@ def sim_status(sim_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/sim/idempotency")
+def sim_idempotency(
+    key: str = Query(min_length=8, max_length=128),
+):
+    """Look up an existing submission without creating or starting a run."""
+    from hedge_fund.simulation.runner import find_sim_by_idempotency_key
+
+    existing = find_sim_by_idempotency_key(_DB_PATH, key)
+    return {"found": existing is not None, "sim_id": existing}
 
 
 @router.post("/sim/{sim_id}/cancel")
@@ -380,5 +408,3 @@ def sim_lineage(sim_id: int):
     except Exception as e:
         logger.exception("simulation lineage lookup failed")
         raise HTTPException(status_code=500, detail=str(e))
-
-
