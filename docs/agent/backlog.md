@@ -42,7 +42,8 @@ and verified in one run. Update status with the date and commit hash.
 
 ### AIHF-024 — Daily continuous paper trading and decision reporting
 Status: open — increment 1 done (2026-12-03, `d35f974`): duplicate-safe
-idempotent continuation. Remaining increments below; still high priority.
+idempotent continuation; increment 2 done (2026-12-04, `af67188`): read-only
+paper-session planner. Remaining increments below; still high priority.
 Goal: provide continuous paper trading alongside historical backtesting. On each
 US market trading day, acquire the latest available market data, continue an
 existing simulated account using its prior cash and positions, and show the
@@ -79,9 +80,22 @@ Progress:
   Retries replay the covering run even after the chain advances or changes
   connection/model; cancelled replays return immediately. OpenSpec:
   `openspec/changes/idempotent-daily-continuation/`.
-- [ ] Increment 2 — paper-session planner: exchange calendar, signal, execution
-  and valuation dates, latest completed parent, missing/stale data, and
-  market-closed states.
+- [x] Increment 2 — paper-session planner (`af67188`): read-only planner at
+  `hedge_fund/simulation/paper_session.py`, exposed through
+  `GET /dashboard/sim/paper-session/plan` and `aihf_ops.py plan`. Resolves the
+  next XNYS session, reuses `load_carried_book` for carryability, reports
+  signal/execution/valuation dates, and classifies `ready`,
+  `waiting_for_close`, `waiting_for_data`, `market_closed`, `already_current`,
+  `no_parent`, or `parent_not_carryable`. Readiness distinguishes missing bars,
+  stale coverage, and bars that need a forced refresh because a fresh coverage
+  interval would make a normal incremental fetch skip them. It does not fetch,
+  submit, schedule, or catch up missed sessions. OpenSpec:
+  `openspec/changes/paper-session-planner/`.
+- Known planner limitation from live evidence: parent run 16 is valued
+  2026-08-18 while the New York target was 2026-12-03. The plan correctly
+  reports only the immediate next session (2026-08-19), so a scheduler must not
+  treat this as an up-to-date account until increment 5 adds missed-session
+  catch-up.
 - [ ] Increment 3 — opt-in scheduled workflow: one session per date, retry
   policy and locking; no timer without explicit operator authorization.
 - [ ] Increment 4 — daily Web reporting: account value, cash, positions, fills,
