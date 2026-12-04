@@ -1,6 +1,6 @@
 from __future__ import annotations
 import logging
-from datetime import date
+from datetime import date, datetime
 from fastapi import APIRouter, HTTPException, Query
 from research_app.backend.config import settings
 from .schemas import SimRunRequest, ResolvedSimulationLlm
@@ -185,6 +185,29 @@ def sim_preflight(data: SimRunRequest):
         raise
     except (LookupError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/sim/paper-session/plan")
+def sim_paper_session_plan(
+    as_of: datetime | None = None,
+    target_date: date | None = None,
+    parent_run_id: int | None = Query(default=None, gt=0),
+):
+    """Inspect the next carried-book session without starting or fetching."""
+    try:
+        from hedge_fund.simulation.paper_session import plan_paper_session
+
+        return plan_paper_session(
+            _DB_PATH,
+            as_of=as_of,
+            target_date=target_date,
+            parent_run_id=parent_run_id,
+        )
+    except (LookupError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("paper-session planning failed")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.post("/sim/run")

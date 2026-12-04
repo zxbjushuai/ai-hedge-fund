@@ -923,6 +923,42 @@ def cmd_continue(args: argparse.Namespace) -> int:
     return 0 if record["status"].get("status") == "completed" else 1
 
 
+def cmd_plan(args: argparse.Namespace) -> int:
+    params = []
+    if args.as_of:
+        params.append(f"as_of={quote(args.as_of, safe='')}")
+    if args.target_date:
+        params.append(f"target_date={quote(args.target_date, safe='')}")
+    if args.from_run is not None:
+        params.append(f"parent_run_id={args.from_run}")
+    path = "/dashboard/sim/paper-session/plan"
+    if params:
+        path += "?" + "&".join(params)
+    plan = api("GET", path)
+    if args.json:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0
+    print(f"paper session: {plan['status']}")
+    if plan.get("reason"):
+        print(f"  reason: {plan['reason']}")
+    parent = plan.get("parent_run") or {}
+    if parent:
+        print(f"  parent: run {parent.get('id')} valued {parent.get('valuation_date')}")
+    session = plan.get("session") or {}
+    if session.get("execution_date"):
+        print(
+            f"  signal {session.get('signal_date')} -> "
+            f"execute/value {session.get('execution_date')}"
+        )
+    data = plan.get("data") or {}
+    print(f"  data: {data.get('status', 'unknown')}")
+    if data.get("force_refresh"):
+        forced = [item["ticker"] for item in data.get("tickers", []) if item.get("fetch_force")]
+        print(f"  force refresh: {', '.join(forced)}")
+    print(f"  next action: {plan.get('next_action')}")
+    return 0
+
+
 def add_sim_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tickers", help="comma-separated; default docs/agent/universe.txt")
     parser.add_argument("--connection", default=DEFAULT_CONNECTION)
@@ -993,6 +1029,13 @@ def build_parser() -> argparse.ArgumentParser:
     matrix = sub.add_parser("matrix", help="run a reproducible backtest matrix from JSON")
     matrix.add_argument("--spec", required=True, help="path to the matrix JSON document")
     matrix.set_defaults(func=cmd_matrix)
+
+    plan = sub.add_parser("plan", help="inspect the next paper-trading session without starting it")
+    plan.add_argument("--as-of", help="timezone-aware timestamp; defaults to now UTC")
+    plan.add_argument("--date", dest="target_date", help="New York target date (YYYY-MM-DD)")
+    plan.add_argument("--from-run", type=int, help="require this completed parent run")
+    plan.add_argument("--json", action="store_true")
+    plan.set_defaults(func=cmd_plan)
 
     cont = sub.add_parser("continue")
     cont.add_argument("--from-run", type=int)

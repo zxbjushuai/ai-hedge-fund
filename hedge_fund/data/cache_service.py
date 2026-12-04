@@ -32,6 +32,20 @@ def us_sessions(start_date: str, end_date: str) -> list[str]:
     return [str(value.date()) for value in _us_calendar(start_date, end_date).sessions_in_range(start_date, end_date)]
 
 
+def us_session_hours(session_date: str) -> tuple[datetime, datetime] | None:
+    """Return the regular XNYS open and close for a session in UTC."""
+    try:
+        calendar = _us_calendar(session_date, session_date)
+        open_at = calendar.session_open(session_date)
+        close_at = calendar.session_close(session_date)
+    except (KeyError, ValueError):
+        return None
+    return (
+        open_at.to_pydatetime().astimezone(timezone.utc),
+        close_at.to_pydatetime().astimezone(timezone.utc),
+    )
+
+
 def sync_us_catalog(db_path: str, adapter: USMarketDataAdapter | None = None) -> dict:
     adapter = adapter or USMarketDataAdapter()
     entries = adapter.sync_catalog()
