@@ -43,7 +43,8 @@ and verified in one run. Update status with the date and commit hash.
 ### AIHF-024 — Daily continuous paper trading and decision reporting
 Status: open — increment 1 done (2026-12-03, `d35f974`): duplicate-safe
 idempotent continuation; increment 2 done (2026-12-04, `af67188`): read-only
-paper-session planner. Remaining increments below; still high priority.
+paper-session planner; increment 3 done (2026-12-05, `89e5069`): locked one-shot
+paper-session workflow. Increments 4-5 remain; still high priority.
 Goal: provide continuous paper trading alongside historical backtesting. On each
 US market trading day, acquire the latest available market data, continue an
 existing simulated account using its prior cash and positions, and show the
@@ -96,8 +97,21 @@ Progress:
   reports only the immediate next session (2026-08-19), so a scheduler must not
   treat this as an up-to-date account until increment 5 adds missed-session
   catch-up.
-- [ ] Increment 3 — opt-in scheduled workflow: one session per date, retry
-  policy and locking; no timer without explicit operator authorization.
+- [x] Increment 3 — one-shot opt-in workflow (`89e5069`):
+  `aihf_ops.py paper-session` acquires a non-blocking process lock, plans,
+  fetches the minimum missing raw-price range, replans, and submits at most one
+  carried-book continuation. Stable session idempotency keys, pinned plans
+  across retries, date-range overlap detection, monitoring of in-flight
+  children, bounded `429`/`5xx` retries, and terminal-failure handling. It
+  inherits and verifies the parent's persisted LLM connection ID/model/vendor/
+  protocol/base URL; missing or edited identity fails closed. No timer is
+  installed or enabled. OpenSpec:
+  `openspec/changes/daily-paper-session-workflow/`.
+- Operational gap from increment 3: a truncated lineage response blocks
+  submission until an operator inspects the run; only a date-addressable
+  duplicate lookup would remove that interruption.
+- The workflow advances exactly one session; it still does not catch up missed
+  sessions, so do not treat an old parent chain as current.
 - [ ] Increment 4 — daily Web reporting: account value, cash, positions, fills,
   and recorded buy/sell/no-trade reasons with date navigation.
 - [ ] Increment 5 — hardening: missed sessions, interrupted-run resume
