@@ -70,6 +70,12 @@ def _parent_payload(run: SimRun, valuation_date: str | None, carryable: bool) ->
         "tickers": json.loads(run.tickers),
         "benchmark": (run.benchmark or "SPY").strip().upper(),
         "carryable": carryable,
+        "llm_provider": run.llm_provider,
+        "llm_connection_id": run.llm_connection_id,
+        "llm_connection_name": run.llm_connection_name,
+        "llm_model": run.llm_model,
+        "llm_protocol": run.llm_protocol,
+        "llm_base_url": run.llm_base_url,
     }
 
 

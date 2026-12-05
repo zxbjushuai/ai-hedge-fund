@@ -37,6 +37,12 @@ def _seed_run(
             name=name,
             tickers=json.dumps(["AAA", "BBB"]),
             benchmark="SPY",
+            llm_provider="custom",
+            llm_connection_id=4,
+            llm_connection_name="sub2api opencode go",
+            llm_model="deepseek-v4.1-flash",
+            llm_protocol="openai_chat_completions",
+            llm_base_url="http://127.0.0.1:18080/v1",
             start_date="2024-01-02",
             end_date=valuation_date,
             initial_capital=100_000.0,
@@ -135,6 +141,12 @@ def test_plan_ready_uses_parent_close_as_signal_and_next_session_as_execution(tm
 
     assert plan["status"] == "ready"
     assert plan["parent_run"]["id"] == parent_id
+    assert plan["parent_run"]["llm_provider"] == "custom"
+    assert plan["parent_run"]["llm_connection_id"] == 4
+    assert plan["parent_run"]["llm_connection_name"] == "sub2api opencode go"
+    assert plan["parent_run"]["llm_model"] == "deepseek-v4.1-flash"
+    assert plan["parent_run"]["llm_protocol"] == "openai_chat_completions"
+    assert plan["parent_run"]["llm_base_url"] == "http://127.0.0.1:18080/v1"
     assert plan["session"] == {
         "signal_date": SIGNAL_DATE,
         "execution_date": EXECUTION_DATE,

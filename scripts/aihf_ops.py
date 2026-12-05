@@ -7,12 +7,14 @@ All commands talk to the locally running research_app backend.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -64,10 +66,25 @@ class SimulationSubmissionError(RuntimeError):
     """The backend may have accepted a simulation whose run ID is unknown."""
 
 
+class PaperSessionBusy(RuntimeError):
+    """Another paper-session workflow holds the process lock."""
+
+
+class ApiError(RuntimeError):
+    """The backend returned an HTTP error response."""
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def api(method: str, path: str, payload: dict | None = None) -> dict:
     response = requests.request(method, API + path, json=payload, timeout=60)
     if response.status_code >= 400:
-        raise RuntimeError(f"{method} {path} -> {response.status_code}: {response.text[:1000]}")
+        raise ApiError(
+            f"{method} {path} -> {response.status_code}: {response.text[:1000]}",
+            response.status_code,
+        )
     return response.json()
 
 
@@ -272,12 +289,13 @@ def run_simulation(
     benchmark: str | None = None,
     carried_from_run_id: int | None = None,
     idempotency_key: str | None = None,
+    connection_id: int | None = None,
 ) -> dict:
     if idempotency_key is not None:
         existing = lookup_idempotent_run(idempotency_key)
         if existing is not None:
             return replay_simulation(existing, name, idempotency_key)
-    connection_id = resolve_connection(connection)
+    resolved_connection_id = connection_id if connection_id is not None else resolve_connection(connection)
     payload = {
         "tickers": tickers,
         "benchmark": benchmark or BENCHMARK,
@@ -285,7 +303,7 @@ def run_simulation(
         "end_date": end.isoformat(),
         "initial_capital": capital,
         "name": name,
-        "llm_connection_id": connection_id,
+        "llm_connection_id": resolved_connection_id,
         "model": model,
         "llm_concurrency": concurrency,
         "confirm_cost": True,
@@ -959,6 +977,348 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
+def paper_session_lock():
+    """Hold the one-shot workflow lock for the duration of the process."""
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = OUT_DIR / "paper-session.lock"
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise PaperSessionBusy(str(lock_path)) from exc
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"pid={os.getpid()} started={time.strftime('%Y-%m-%dT%H:%M:%S')}\n")
+        handle.flush()
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def _paper_session_plan(args: argparse.Namespace) -> dict:
+    params = []
+    if args.as_of:
+        params.append(f"as_of={quote(args.as_of, safe='')}")
+    if args.target_date:
+        params.append(f"target_date={quote(args.target_date, safe='')}")
+    if args.from_run is not None:
+        params.append(f"parent_run_id={args.from_run}")
+    path = "/dashboard/sim/paper-session/plan"
+    if params:
+        path += "?" + "&".join(params)
+    return api("GET", path)
+
+
+def _print_paper_session_wait(plan: dict) -> None:
+    print(f"paper session: {plan.get('status')}")
+    if plan.get("reason"):
+        print(f"  reason: {plan['reason']}")
+    print(f"  next action: {plan.get('next_action')}")
+
+
+def _fetch_paper_session_data(plan: dict) -> dict:
+    parent = plan.get("parent_run") or {}
+    data = plan.get("data") or {}
+    start = data.get("required_start")
+    end = data.get("required_end")
+    if not start or not end:
+        raise ValueError("paper-session plan has no required price range")
+    job = api(
+        "POST",
+        "/dashboard/cache/jobs",
+        {
+            "selection": {"tickers": parent.get("tickers") or []},
+            "benchmark": parent.get("benchmark") or BENCHMARK,
+            "start_date": start,
+            "end_date": end,
+            "data_types": ["prices"],
+            "force": bool(data.get("force_refresh")),
+        },
+    )
+    final = wait_cache(job["id"])
+    print("cache final:", final.get("status"), final.get("progress"), flush=True)
+    return final
+
+
+def _paper_session_idempotency_key(
+    *,
+    root_run_id: int,
+    execution_date: str,
+    tickers: list[str],
+    benchmark: str,
+    connection: str,
+    model: str,
+) -> str:
+    material = {
+        "root_run_id": root_run_id,
+        "execution_date": execution_date,
+        "tickers": sorted({ticker.strip().upper() for ticker in tickers}),
+        "benchmark": benchmark.strip().upper(),
+        "connection": connection.strip(),
+        "model": model.strip(),
+    }
+    digest = hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    return f"paper:{root_run_id}:{execution_date}:{digest}"
+
+
+def _normalize_base_url(value: str | None) -> str:
+    return (value or "").strip().rstrip("/")
+
+
+def _verify_paper_session_connection(parent: dict, connection_id: int) -> None:
+    providers = api("GET", "/dashboard/llm/providers").get("providers", [])
+    current = next(
+        (
+            provider
+            for provider in providers
+            if provider.get("id") == connection_id
+            and not isinstance(provider.get("id"), bool)
+        ),
+        None,
+    )
+    if current is None:
+        raise ValueError(
+            f"parent run {parent.get('id')} references connection {connection_id}, "
+            "which no longer exists; refusing to switch the paper account"
+        )
+    if current.get("enabled") is False:
+        raise ValueError(
+            f"parent run {parent.get('id')} references disabled connection {connection_id}; "
+            "re-enable it or use `continue` with an explicit replacement"
+        )
+    expected_vendor = parent.get("llm_provider")
+    expected_protocol = parent.get("llm_protocol")
+    expected_base_url = parent.get("llm_base_url")
+    if not expected_vendor or not expected_protocol or not expected_base_url:
+        raise ValueError(
+            f"parent run {parent.get('id')} has an incomplete persisted provider identity; "
+            "refusing to continue without vendor, protocol, and base URL"
+        )
+    actual_base_url = _normalize_base_url(current.get("base_url"))
+    if (
+        current.get("vendor") != expected_vendor
+        or current.get("protocol") != expected_protocol
+        or actual_base_url != _normalize_base_url(expected_base_url)
+    ):
+        raise ValueError(
+            f"connection {connection_id} changed since parent run {parent.get('id')} "
+            f"(persisted vendor/protocol/base_url={expected_vendor}/{expected_protocol}/"
+            f"{expected_base_url}, current={current.get('vendor')}/{current.get('protocol')}/"
+            f"{current.get('base_url')}); refusing to switch the paper account"
+        )
+
+
+def _runs_by_id(runs: list[dict]) -> dict[int, dict]:
+    return {run["id"]: run for run in runs if isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool)}
+
+
+def _run_covers_date(run: dict, execution_date: str) -> bool:
+    try:
+        target = date.fromisoformat(execution_date)
+        start = date.fromisoformat(run.get("start_date") or "")
+        end = date.fromisoformat(run.get("end_date") or "")
+    except ValueError:
+        return False
+    return start <= target <= end
+
+
+def _paper_session_existing_run(runs: list[dict], chain: list[dict], execution_date: str) -> dict | None:
+    chain_ids = {run["id"] for run in chain}
+    existing = next(
+        (run for run in runs if _run_covers_date(run, execution_date) and (run.get("id") in chain_ids or run.get("carried_from_run_id") in chain_ids)),
+        None,
+    )
+    if existing is not None:
+        return existing
+    for run in chain:
+        lineage = api("GET", f"/dashboard/sim/lineage/{run['id']}")
+        if lineage.get("children_truncated"):
+            raise ValueError(
+                f"cannot rule out a duplicate continuation for run {run['id']}: "
+                "lineage children are truncated; inspect the run before retrying"
+            )
+        child = next(
+            (item for item in lineage.get("children") or [] if _run_covers_date(item, execution_date) and item.get("carried_from_run_id") == run["id"]),
+            None,
+        )
+        if child is not None:
+            return child
+    return None
+
+
+def _monitor_existing_paper_session(existing: dict, args: argparse.Namespace) -> int:
+    status = existing.get("status")
+    sim_id = existing["id"]
+    if status == "completed":
+        print(f"paper session already completed as run {sim_id}", flush=True)
+        return 0
+    if status in {"pending", "running", "cancelling"}:
+        print(f"monitoring existing paper-session run {sim_id} ({status})", flush=True)
+        record = _monitor_simulation(
+            sim_id,
+            args.name or f"paper-session-{sim_id}",
+            {"recovered_existing_run_id": sim_id},
+            {"recovered_existing_run": True},
+        )
+        return 0 if record["status"].get("status") == "completed" else 1
+    print(f"paper session {existing.get('end_date')} already has terminal run {sim_id} ({status})", flush=True)
+    return 1
+
+
+def _continue_planned_paper_session(plan: dict, args: argparse.Namespace) -> int:
+    parent = plan.get("parent_run") or {}
+    continuation = plan.get("continuation") or {}
+    execution_date = (plan.get("session") or {}).get("execution_date")
+    if not parent or not continuation or not execution_date:
+        raise ValueError("paper-session plan is not actionable")
+
+    runs = api("GET", "/dashboard/sim/runs").get("runs", [])
+    runs_by_id = _runs_by_id(runs)
+    chain = _continuation_chain(parent, runs_by_id)
+    existing = _paper_session_existing_run(runs, chain, execution_date)
+    if existing is not None:
+        return _monitor_existing_paper_session(existing, args)
+
+    persisted_connection_id = parent.get("llm_connection_id")
+    connection_id = (
+        persisted_connection_id
+        if isinstance(persisted_connection_id, int)
+        and not isinstance(persisted_connection_id, bool)
+        and persisted_connection_id > 0
+        else None
+    )
+    connection = parent.get("llm_connection_name")
+    model = parent.get("llm_model")
+    if not model or connection_id is None:
+        raise ValueError(
+            f"parent run {parent.get('id')} has no persisted LLM connection ID/model identity; "
+            "refusing to switch the paper account to defaults (use `continue` with explicit "
+            "--connection/--model or choose a newer parent)"
+        )
+    _verify_paper_session_connection(parent, connection_id)
+    connection = connection or f"connection:{connection_id}"
+    root_run_id = chain[-1]["id"]
+    idempotency_key = _paper_session_idempotency_key(
+        root_run_id=root_run_id,
+        execution_date=execution_date,
+        tickers=continuation["tickers"],
+        benchmark=continuation["benchmark"],
+        connection=connection,
+        model=model,
+    )
+    name = args.name or f"paper-{parent['id']}-{execution_date}"
+    record = run_simulation(
+        tickers=continuation["tickers"],
+        start=date.fromisoformat(continuation["start_date"]),
+        end=date.fromisoformat(continuation["end_date"]),
+        name=name,
+        connection=connection,
+        model=model,
+        capital=parent.get("initial_capital") or 100000,
+        concurrency=1,
+        benchmark=continuation["benchmark"],
+        carried_from_run_id=parent["id"],
+        idempotency_key=idempotency_key,
+        connection_id=connection_id,
+    )
+    return 0 if record["status"].get("status") == "completed" else 1
+
+
+def _run_locked_paper_session(args: argparse.Namespace) -> int:
+    attempts = max(1, args.max_attempts)
+    prepared_plan: dict | None = None
+    for attempt in range(1, attempts + 1):
+        if prepared_plan is None:
+            try:
+                plan = _paper_session_plan(args)
+                status = plan.get("status")
+                if status in {"already_current", "market_closed", "waiting_for_close"}:
+                    _print_paper_session_wait(plan)
+                    return 0
+                if status not in {"ready", "waiting_for_data"}:
+                    _print_paper_session_wait(plan)
+                    return 1
+                if status == "waiting_for_data":
+                    _fetch_paper_session_data(plan)
+                    plan = _paper_session_plan(args)
+                    status = plan.get("status")
+                    if status in {"already_current", "market_closed", "waiting_for_close"}:
+                        _print_paper_session_wait(plan)
+                        return 0
+                    if status != "ready":
+                        if attempt < attempts:
+                            print(
+                                f"paper session is still {status or 'unknown'} after cache refresh; retrying",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            if args.retry_delay > 0:
+                                time.sleep(args.retry_delay)
+                            continue
+                        _print_paper_session_wait(plan)
+                        return 1
+                prepared_plan = plan
+            except Exception as exc:
+                if not _retryable_paper_session_error(exc) or attempt >= attempts:
+                    raise
+                print(
+                    f"paper-session preparation attempt {attempt} failed: {exc}; retrying",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if args.retry_delay > 0:
+                    time.sleep(args.retry_delay)
+                continue
+        try:
+            print(
+                f"paper session ready: {prepared_plan['session']['signal_date']} -> {prepared_plan['session']['execution_date']}",
+                flush=True,
+            )
+            return _continue_planned_paper_session(prepared_plan, args)
+        except Exception as exc:
+            if not _retryable_paper_session_error(exc) or attempt >= attempts:
+                raise
+            print(
+                f"paper-session attempt {attempt} failed: {exc}; retrying with the same session identity",
+                file=sys.stderr,
+                flush=True,
+            )
+            if args.retry_delay > 0:
+                time.sleep(args.retry_delay)
+    return 1
+
+
+def _retryable_paper_session_error(exc: Exception) -> bool:
+    if isinstance(exc, ApiError):
+        return exc.status_code == 429 or exc.status_code >= 500
+    if isinstance(exc, (SimulationSubmissionError, SimulationMonitoringError)):
+        cause = exc.__cause__
+        if isinstance(cause, ApiError):
+            return cause.status_code == 429 or cause.status_code >= 500
+        return True
+    return isinstance(
+        exc,
+        (
+            requests.RequestException,
+            TimeoutError,
+        ),
+    )
+
+
+def cmd_paper_session(args: argparse.Namespace) -> int:
+    try:
+        with paper_session_lock():
+            return _run_locked_paper_session(args)
+    except PaperSessionBusy:
+        print("paper-session workflow is already running", file=sys.stderr)
+        return 75
+
+
 def add_sim_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tickers", help="comma-separated; default docs/agent/universe.txt")
     parser.add_argument("--connection", default=DEFAULT_CONNECTION)
@@ -1036,6 +1396,18 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--from-run", type=int, help="require this completed parent run")
     plan.add_argument("--json", action="store_true")
     plan.set_defaults(func=cmd_plan)
+
+    paper = sub.add_parser(
+        "paper-session",
+        help="fetch missing prices and continue at most one paper-trading session",
+    )
+    paper.add_argument("--as-of", help="timezone-aware timestamp; defaults to now UTC")
+    paper.add_argument("--date", dest="target_date", help="New York target date (YYYY-MM-DD)")
+    paper.add_argument("--from-run", type=int, help="require this completed parent run")
+    paper.add_argument("--max-attempts", type=int, default=2)
+    paper.add_argument("--retry-delay", type=float, default=5.0)
+    paper.add_argument("--name")
+    paper.set_defaults(func=cmd_paper_session)
 
     cont = sub.add_parser("continue")
     cont.add_argument("--from-run", type=int)
