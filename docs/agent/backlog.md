@@ -91,8 +91,9 @@ Progress:
   `waiting_for_close`, `waiting_for_data`, `market_closed`, `already_current`,
   `no_parent`, or `parent_not_carryable`. Readiness distinguishes missing bars,
   stale coverage, and bars that need a forced refresh because a fresh coverage
-  interval would make a normal incremental fetch skip them. It does not fetch,
-  submit, schedule, or catch up missed sessions. OpenSpec:
+  interval would make a normal incremental fetch skip them. At that increment it
+  did not fetch, submit, schedule, or catch up missed sessions (increments 3–5
+  add those). OpenSpec:
   `openspec/changes/paper-session-planner/`.
 - Increment 5a resolves the live planner limitation: parent run 16 is valued
   2026-08-18 while the New York target is 2026-12-06. With the default 20-session
@@ -103,15 +104,15 @@ Progress:
   `aihf_ops.py paper-session` acquires a non-blocking process lock, plans,
   fetches the minimum missing raw-price range, replans, and submits at most one
   carried-book continuation. Stable session idempotency keys, pinned plans
-  across retries, date-range overlap detection, monitoring of in-flight
+  across retries, coverage-date duplicate detection, monitoring of in-flight
   children, bounded `429`/`5xx` retries, and terminal-failure handling. It
   inherits and verifies the parent's persisted LLM connection ID/model/vendor/
   protocol/base URL; missing or edited identity fails closed. No timer is
   installed or enabled. OpenSpec:
   `openspec/changes/daily-paper-session-workflow/`.
 - Operational gap from increment 3: a truncated lineage response blocks
-  submission until an operator inspects the run; only a date-addressable
-  duplicate lookup would remove that interruption.
+  submission until an operator inspects the run. Increment 5a still fails closed
+  on truncation, even when a direct child is present in the run list.
 - [ ] Increment 4 — daily Web reporting: account value, cash, positions, fills,
   and recorded buy/sell/no-trade reasons with date navigation.
 - [x] Increment 5a — bounded missed-session catch-up (`6e1abae`): planner selects
