@@ -63,6 +63,7 @@ def _args(**overrides) -> SimpleNamespace:
         "as_of": None,
         "target_date": None,
         "from_run": None,
+        "max_sessions": None,
         "max_attempts": 2,
         "retry_delay": 0,
         "name": None,
@@ -213,6 +214,7 @@ def test_paper_session_submits_one_child_with_stable_session_identity(tmp_path, 
     assert ops.cmd_paper_session(_args()) == 0
     expected_key = ops._paper_session_idempotency_key(
         root_run_id=12,
+        start_date="2024-01-05",
         execution_date="2024-01-08",
         tickers=["AAA", "BBB"],
         benchmark="SPY",
@@ -236,6 +238,65 @@ def test_paper_session_submits_one_child_with_stable_session_identity(tmp_path, 
     assert expected_key.startswith("paper:12:2024-01-08:")
     assert len(expected_key) <= 128
     assert len([path for _, path, _ in calls if path.startswith("POST")]) == 0
+
+
+def test_paper_session_identity_includes_the_full_continuation_range():
+    base = dict(
+        root_run_id=12,
+        execution_date="2024-01-08",
+        tickers=["AAA", "BBB"],
+        benchmark="SPY",
+        connection="sub2api opencode go",
+        model="deepseek-v4.1-flash",
+    )
+
+    first = ops._paper_session_idempotency_key(start_date="2024-01-05", **base)
+    second = ops._paper_session_idempotency_key(start_date="2024-01-04", **base)
+
+    assert first != second
+
+
+def test_paper_session_submits_one_run_for_all_eligible_missed_sessions(
+    tmp_path, monkeypatch, verified_connection
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    captured = {}
+
+    def fake_api(method, path, payload=None):
+        if path.startswith("/dashboard/sim/paper-session/plan"):
+            return _plan(execution_date="2024-01-12")
+        if path == "/dashboard/sim/runs":
+            return {"runs": [_parent_run()]}
+        if path == "/dashboard/sim/lineage/12":
+            return {"run_id": 12, "parent": None, "children": []}
+        raise AssertionError((method, path, payload))
+
+    def fake_run_simulation(**kwargs):
+        captured.update(kwargs)
+        return {"status": {"status": "completed"}}
+
+    monkeypatch.setattr(ops, "api", fake_api)
+    monkeypatch.setattr(ops, "run_simulation", fake_run_simulation)
+
+    assert ops.cmd_paper_session(_args(max_sessions=20)) == 0
+    assert captured["start"] == ops.date(2024, 1, 5)
+    assert captured["end"] == ops.date(2024, 1, 12)
+    assert captured["carried_from_run_id"] == 12
+
+
+def test_paper_session_fails_before_fetching_or_submitting_when_limit_is_exceeded(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    plan = _plan("catch_up_limit_exceeded", execution_date="2024-01-12")
+    plan["reason"] = "5 missed sessions exceed max_sessions=2"
+    plan["next_action"] = "raise_catch_up_limit"
+
+    monkeypatch.setattr(ops, "api", lambda *args, **kwargs: plan)
+    monkeypatch.setattr(ops, "wait_cache", lambda job_id: pytest.fail("no cache"))
+    monkeypatch.setattr(ops, "run_simulation", lambda **kwargs: pytest.fail("no run"))
+
+    assert ops.cmd_paper_session(_args(max_sessions=2)) == 1
 
 
 def test_paper_session_replays_existing_child_for_session_without_resubmitting(tmp_path, monkeypatch):
@@ -340,6 +401,317 @@ def test_paper_session_monitors_an_in_flight_existing_child(tmp_path, monkeypatc
 
     assert ops.cmd_paper_session(_args()) == 0
     assert monitored == [13]
+
+
+def test_paper_session_continues_after_monitoring_an_overlapping_partial_child(
+    tmp_path, monkeypatch, verified_connection
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    child = {
+        **_parent_run(),
+        "id": 13,
+        "status": "running",
+        "start_date": "2024-01-05",
+        "end_date": "2024-01-09",
+        "carried_from_run_id": 12,
+        "llm_connection_id": 4,
+    }
+    completed_child = {**child, "status": "completed"}
+    first_plan = _plan(execution_date="2024-01-12")
+    second_plan = _plan(execution_date="2024-01-12")
+    second_plan["parent_run"].update({"id": 13, "valuation_date": "2024-01-09"})
+    second_plan["session"].update(
+        {
+            "signal_date": "2024-01-09",
+            "execution_date": "2024-01-12",
+            "valuation_date": "2024-01-12",
+        }
+    )
+    second_plan["continuation"].update(
+        {
+            "start_date": "2024-01-09",
+            "end_date": "2024-01-12",
+            "carried_from_run_id": 13,
+        }
+    )
+    plans = [first_plan, second_plan]
+    run_lists = [
+        {"runs": [child, _parent_run()]},
+        {"runs": [completed_child, _parent_run()]},
+    ]
+    plan_paths = []
+    monitored = []
+    submitted = {}
+
+    def fake_api(method, path, payload=None):
+        if path.startswith("/dashboard/sim/paper-session/plan"):
+            plan_paths.append(path)
+            return plans.pop(0)
+        if path == "/dashboard/sim/runs":
+            return run_lists.pop(0)
+        if path == "/dashboard/sim/result/13":
+            return {"final_nav": 101_000.0, "total_return_pct": 1.0}
+        if path == "/dashboard/sim/lineage/13":
+            return {"run_id": 13, "parent": _parent_run(), "children": []}
+        if path == "/dashboard/sim/lineage/12":
+            return {"run_id": 12, "parent": None, "children": [completed_child]}
+        raise AssertionError((method, path, payload))
+
+    def fake_wait_sim(sim_id):
+        monitored.append(sim_id)
+        return {"status": "completed", "current_day": 3, "total_days": 3}
+
+    def fake_run_simulation(**kwargs):
+        submitted.update(kwargs)
+        return {"status": {"status": "completed"}}
+
+    monkeypatch.setattr(ops, "api", fake_api)
+    monkeypatch.setattr(ops, "wait_sim", fake_wait_sim)
+    monkeypatch.setattr(ops, "run_simulation", fake_run_simulation)
+
+    assert ops.cmd_paper_session(_args(max_sessions=20, from_run=12)) == 0
+    assert plan_paths == [
+        "/dashboard/sim/paper-session/plan?parent_run_id=12&max_sessions=20",
+        "/dashboard/sim/paper-session/plan?parent_run_id=13&max_sessions=20",
+    ]
+    assert monitored == [13]
+    assert submitted["start"] == ops.date(2024, 1, 9)
+    assert submitted["end"] == ops.date(2024, 1, 12)
+    assert submitted["carried_from_run_id"] == 13
+
+
+def test_paper_session_ignores_a_sibling_ending_on_the_parent_valuation_date(
+    tmp_path, monkeypatch, verified_connection
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    child = {
+        **_parent_run(),
+        "id": 17,
+        "start_date": "2024-01-05",
+        "end_date": "2024-01-08",
+        "carried_from_run_id": 12,
+        "llm_connection_id": 4,
+    }
+    sibling = {
+        **_parent_run(),
+        "id": 18,
+        "start_date": "2024-01-05",
+        "end_date": "2024-01-08",
+        "carried_from_run_id": 12,
+    }
+    plan = _plan(execution_date="2024-01-09")
+    plan["parent_run"].update({"id": 17, "valuation_date": "2024-01-08"})
+    plan["session"].update(
+        {
+            "signal_date": "2024-01-08",
+            "execution_date": "2024-01-09",
+            "valuation_date": "2024-01-09",
+        }
+    )
+    plan["continuation"].update(
+        {
+            "start_date": "2024-01-08",
+            "end_date": "2024-01-09",
+            "carried_from_run_id": 17,
+        }
+    )
+    submitted = {}
+
+    def fake_api(method, path, payload=None):
+        if path.startswith("/dashboard/sim/paper-session/plan"):
+            return plan
+        if path == "/dashboard/sim/runs":
+            return {"runs": [sibling, child, _parent_run()]}
+        if path == "/dashboard/sim/lineage/17":
+            return {"run_id": 17, "parent": _parent_run(), "children": []}
+        if path == "/dashboard/sim/lineage/12":
+            return {"run_id": 12, "parent": None, "children": [sibling, child]}
+        raise AssertionError((method, path, payload))
+
+    def fake_run_simulation(**kwargs):
+        submitted.update(kwargs)
+        return {"status": {"status": "completed"}}
+
+    monkeypatch.setattr(ops, "api", fake_api)
+    monkeypatch.setattr(ops, "run_simulation", fake_run_simulation)
+
+    assert ops.cmd_paper_session(_args()) == 0
+    assert submitted["start"] == ops.date(2024, 1, 8)
+    assert submitted["end"] == ops.date(2024, 1, 9)
+    assert submitted["carried_from_run_id"] == 17
+
+
+def test_paper_session_refuses_a_divergent_sibling_overlapping_the_catch_up(
+    tmp_path, monkeypatch, verified_connection
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    child = {
+        **_parent_run(),
+        "id": 17,
+        "start_date": "2024-01-05",
+        "end_date": "2024-01-08",
+        "carried_from_run_id": 12,
+        "llm_connection_id": 4,
+    }
+    sibling = {
+        **_parent_run(),
+        "id": 18,
+        "status": "running",
+        "start_date": "2024-01-05",
+        "end_date": "2024-01-10",
+        "carried_from_run_id": 12,
+    }
+    plan = _plan(execution_date="2024-01-12")
+    plan["parent_run"].update({"id": 17, "valuation_date": "2024-01-08"})
+    plan["session"].update(
+        {
+            "signal_date": "2024-01-08",
+            "execution_date": "2024-01-12",
+            "valuation_date": "2024-01-12",
+        }
+    )
+    plan["continuation"].update(
+        {
+            "start_date": "2024-01-08",
+            "end_date": "2024-01-12",
+            "carried_from_run_id": 17,
+        }
+    )
+
+    def fake_api(method, path, payload=None):
+        if path.startswith("/dashboard/sim/paper-session/plan"):
+            return plan
+        if path == "/dashboard/sim/runs":
+            return {"runs": [sibling, child, _parent_run()]}
+        if path == "/dashboard/sim/lineage/17":
+            return {"run_id": 17, "parent": _parent_run(), "children": []}
+        if path == "/dashboard/sim/lineage/12":
+            return {"run_id": 12, "parent": None, "children": [sibling, child]}
+        raise AssertionError((method, path, payload))
+
+    monkeypatch.setattr(ops, "api", fake_api)
+    monkeypatch.setattr(ops, "run_simulation", lambda **kwargs: pytest.fail("divergent branch"))
+
+    with pytest.raises(ValueError, match="sibling of parent run 17"):
+        ops.cmd_paper_session(_args())
+
+
+def test_paper_session_refuses_a_divergent_sibling_even_with_a_direct_child(
+    tmp_path, monkeypatch, verified_connection
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    child = {
+        **_parent_run(),
+        "id": 17,
+        "start_date": "2024-01-05",
+        "end_date": "2024-01-08",
+        "carried_from_run_id": 12,
+        "llm_connection_id": 4,
+    }
+    direct = {
+        **_parent_run(),
+        "id": 19,
+        "status": "running",
+        "start_date": "2024-01-08",
+        "end_date": "2024-01-10",
+        "carried_from_run_id": 17,
+    }
+    sibling = {
+        **_parent_run(),
+        "id": 18,
+        "status": "completed",
+        "start_date": "2024-01-05",
+        "end_date": "2024-01-10",
+        "carried_from_run_id": 12,
+    }
+    plan = _plan(execution_date="2024-01-12")
+    plan["parent_run"].update({"id": 17, "valuation_date": "2024-01-08"})
+    plan["session"].update(
+        {
+            "signal_date": "2024-01-08",
+            "execution_date": "2024-01-12",
+            "valuation_date": "2024-01-12",
+        }
+    )
+    plan["continuation"].update(
+        {
+            "start_date": "2024-01-08",
+            "end_date": "2024-01-12",
+            "carried_from_run_id": 17,
+        }
+    )
+
+    def fake_api(method, path, payload=None):
+        if path.startswith("/dashboard/sim/paper-session/plan"):
+            return plan
+        if path == "/dashboard/sim/runs":
+            return {"runs": [direct, sibling, child, _parent_run()]}
+        if path == "/dashboard/sim/lineage/17":
+            return {"run_id": 17, "parent": _parent_run(), "children": [direct]}
+        if path == "/dashboard/sim/lineage/12":
+            return {"run_id": 12, "parent": None, "children": [sibling, child]}
+        raise AssertionError((method, path, payload))
+
+    monkeypatch.setattr(ops, "api", fake_api)
+    monkeypatch.setattr(ops, "run_simulation", lambda **kwargs: pytest.fail("divergent branch"))
+    monkeypatch.setattr(ops, "wait_sim", lambda sim_id: pytest.fail("divergent branch"))
+
+    with pytest.raises(ValueError, match="sibling of parent run 17"):
+        ops.cmd_paper_session(_args())
+
+
+def test_paper_session_advances_past_a_parent_that_is_its_ancestors_child(
+    tmp_path, monkeypatch, verified_connection
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    child = {
+        **_parent_run(),
+        "id": 17,
+        "start_date": "2024-01-05",
+        "end_date": "2024-01-08",
+        "carried_from_run_id": 12,
+        "llm_connection_id": 4,
+    }
+    plan = _plan(execution_date="2024-01-09")
+    plan["parent_run"].update({"id": 17, "valuation_date": "2024-01-08"})
+    plan["session"].update(
+        {
+            "signal_date": "2024-01-08",
+            "execution_date": "2024-01-09",
+            "valuation_date": "2024-01-09",
+        }
+    )
+    plan["continuation"].update(
+        {
+            "start_date": "2024-01-08",
+            "end_date": "2024-01-09",
+            "carried_from_run_id": 17,
+        }
+    )
+    captured = {}
+
+    def fake_api(method, path, payload=None):
+        if path.startswith("/dashboard/sim/paper-session/plan"):
+            return plan
+        if path == "/dashboard/sim/runs":
+            return {"runs": [child, _parent_run()]}
+        if path == "/dashboard/sim/lineage/17":
+            return {"run_id": 17, "parent": _parent_run(), "children": []}
+        if path == "/dashboard/sim/lineage/12":
+            return {"run_id": 12, "parent": None, "children": [child]}
+        raise AssertionError((method, path, payload))
+
+    def fake_run_simulation(**kwargs):
+        captured.update(kwargs)
+        return {"status": {"status": "completed"}}
+
+    monkeypatch.setattr(ops, "api", fake_api)
+    monkeypatch.setattr(ops, "run_simulation", fake_run_simulation)
+
+    assert ops.cmd_paper_session(_args()) == 0
+    assert captured["start"] == ops.date(2024, 1, 8)
+    assert captured["end"] == ops.date(2024, 1, 9)
+    assert captured["carried_from_run_id"] == 17
 
 
 def test_paper_session_retries_transient_submission_with_same_key(tmp_path, monkeypatch, verified_connection):
@@ -615,3 +987,25 @@ def test_paper_session_refuses_a_legacy_parent_without_connection_id(tmp_path, m
 
     with pytest.raises(ValueError, match="persisted LLM connection ID/model identity"):
         ops.cmd_paper_session(_args())
+
+
+def test_paper_session_plan_forwards_catch_up_limit(monkeypatch):
+    calls = []
+
+    def fake_api(method, path, payload=None):
+        calls.append((method, path, payload))
+        return _plan()
+
+    monkeypatch.setattr(ops, "api", fake_api)
+
+    ops._paper_session_plan(_args(max_sessions=30))
+
+    assert calls == [
+        ("GET", "/dashboard/sim/paper-session/plan?max_sessions=30", None)
+    ]
+
+
+def test_paper_session_parser_accepts_a_catch_up_limit():
+    args = ops.build_parser().parse_args(["paper-session", "--max-sessions", "30"])
+
+    assert args.max_sessions == 30

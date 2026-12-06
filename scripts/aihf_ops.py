@@ -949,6 +949,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
         params.append(f"target_date={quote(args.target_date, safe='')}")
     if args.from_run is not None:
         params.append(f"parent_run_id={args.from_run}")
+    if args.max_sessions is not None:
+        params.append(f"max_sessions={args.max_sessions}")
     path = "/dashboard/sim/paper-session/plan"
     if params:
         path += "?" + "&".join(params)
@@ -973,6 +975,12 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if data.get("force_refresh"):
         forced = [item["ticker"] for item in data.get("tickers", []) if item.get("fetch_force")]
         print(f"  force refresh: {', '.join(forced)}")
+    catch_up = plan.get("catch_up") or {}
+    if catch_up.get("eligible_sessions"):
+        print(
+            f"  catch-up: {catch_up.get('eligible_session_count', 0)} closed session(s), "
+            f"limit {catch_up.get('max_sessions')}"
+        )
     print(f"  next action: {plan.get('next_action')}")
     return 0
 
@@ -1008,6 +1016,8 @@ def _paper_session_plan(args: argparse.Namespace) -> dict:
         params.append(f"target_date={quote(args.target_date, safe='')}")
     if args.from_run is not None:
         params.append(f"parent_run_id={args.from_run}")
+    if args.max_sessions is not None:
+        params.append(f"max_sessions={args.max_sessions}")
     path = "/dashboard/sim/paper-session/plan"
     if params:
         path += "?" + "&".join(params)
@@ -1048,6 +1058,7 @@ def _fetch_paper_session_data(plan: dict) -> dict:
 def _paper_session_idempotency_key(
     *,
     root_run_id: int,
+    start_date: str,
     execution_date: str,
     tickers: list[str],
     benchmark: str,
@@ -1056,6 +1067,7 @@ def _paper_session_idempotency_key(
 ) -> str:
     material = {
         "root_run_id": root_run_id,
+        "start_date": start_date,
         "execution_date": execution_date,
         "tickers": sorted({ticker.strip().upper() for ticker in tickers}),
         "benchmark": benchmark.strip().upper(),
@@ -1117,24 +1129,68 @@ def _runs_by_id(runs: list[dict]) -> dict[int, dict]:
     return {run["id"]: run for run in runs if isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool)}
 
 
-def _run_covers_date(run: dict, execution_date: str) -> bool:
+def _run_range(run: dict) -> tuple[date, date] | None:
     try:
-        target = date.fromisoformat(execution_date)
         start = date.fromisoformat(run.get("start_date") or "")
         end = date.fromisoformat(run.get("end_date") or "")
     except ValueError:
+        return None
+    if end < start:
+        return None
+    return start, end
+
+
+def _run_overlaps_range(run: dict, start_date: str, end_date: str) -> bool:
+    try:
+        desired_start = date.fromisoformat(start_date)
+        desired_end = date.fromisoformat(end_date)
+    except ValueError:
         return False
-    return start <= target <= end
+    run_range = _run_range(run)
+    # A run's start date is its signal/valuation day; cycles execute after it.
+    # Excluding the shared boundary avoids treating a sibling that ends on the
+    # parent valuation date as an active continuation.
+    return run_range is not None and run_range[0] < desired_end and run_range[1] > desired_start
 
 
-def _paper_session_existing_run(runs: list[dict], chain: list[dict], execution_date: str) -> dict | None:
+def _paper_session_existing_run(
+    runs: list[dict],
+    chain: list[dict],
+    start_date: str,
+    end_date: str,
+) -> dict | None:
+    parent_id = chain[0]["id"]
     chain_ids = {run["id"] for run in chain}
-    existing = next(
-        (run for run in runs if _run_covers_date(run, execution_date) and (run.get("id") in chain_ids or run.get("carried_from_run_id") in chain_ids)),
-        None,
-    )
-    if existing is not None:
-        return existing
+
+    def classify(items: list[dict]) -> tuple[list[dict], list[dict]]:
+        continuations: list[dict] = []
+        conflicts: list[dict] = []
+        for run in items:
+            if run.get("id") in chain_ids or not _run_overlaps_range(run, start_date, end_date):
+                continue
+            carried_from = run.get("carried_from_run_id")
+            if carried_from == parent_id:
+                continuations.append(run)
+            elif carried_from in chain_ids:
+                conflicts.append(run)
+        return continuations, conflicts
+
+    def conflict_error(run: dict) -> ValueError:
+        return ValueError(
+            f"simulation run {run.get('id')} is a sibling of parent run {parent_id} "
+            f"covering {run.get('start_date')}..{run.get('end_date')}; "
+            "inspect the divergent branch before continuing"
+        )
+
+    continuations: list[dict] = []
+    conflicts: list[dict] = []
+
+    def absorb(items: list[dict]) -> None:
+        found_continuations, found_conflicts = classify(items)
+        continuations.extend(found_continuations)
+        conflicts.extend(found_conflicts)
+
+    absorb(runs)
     for run in chain:
         lineage = api("GET", f"/dashboard/sim/lineage/{run['id']}")
         if lineage.get("children_truncated"):
@@ -1142,12 +1198,11 @@ def _paper_session_existing_run(runs: list[dict], chain: list[dict], execution_d
                 f"cannot rule out a duplicate continuation for run {run['id']}: "
                 "lineage children are truncated; inspect the run before retrying"
             )
-        child = next(
-            (item for item in lineage.get("children") or [] if _run_covers_date(item, execution_date) and item.get("carried_from_run_id") == run["id"]),
-            None,
-        )
-        if child is not None:
-            return child
+        absorb(lineage.get("children") or [])
+    if conflicts:
+        raise conflict_error(conflicts[0])
+    if continuations:
+        return continuations[0]
     return None
 
 
@@ -1170,7 +1225,15 @@ def _monitor_existing_paper_session(existing: dict, args: argparse.Namespace) ->
     return 1
 
 
-def _continue_planned_paper_session(plan: dict, args: argparse.Namespace) -> int:
+def _continue_planned_paper_session(
+    plan: dict,
+    args: argparse.Namespace,
+) -> tuple[int, str | None, int | None]:
+    """Submit or monitor the planned continuation.
+
+    Returns the exit code, the valuation date the book advanced to, and the
+    completed run id that can seed a follow-up catch-up, if any.
+    """
     parent = plan.get("parent_run") or {}
     continuation = plan.get("continuation") or {}
     execution_date = (plan.get("session") or {}).get("execution_date")
@@ -1180,9 +1243,20 @@ def _continue_planned_paper_session(plan: dict, args: argparse.Namespace) -> int
     runs = api("GET", "/dashboard/sim/runs").get("runs", [])
     runs_by_id = _runs_by_id(runs)
     chain = _continuation_chain(parent, runs_by_id)
-    existing = _paper_session_existing_run(runs, chain, execution_date)
+    existing = _paper_session_existing_run(
+        runs,
+        chain,
+        continuation.get("start_date") or parent["valuation_date"],
+        continuation.get("end_date") or execution_date,
+    )
     if existing is not None:
-        return _monitor_existing_paper_session(existing, args)
+        existing_id = existing.get("id")
+        advanced_id = (
+            existing_id
+            if isinstance(existing_id, int) and not isinstance(existing_id, bool) and existing_id > 0
+            else None
+        )
+        return _monitor_existing_paper_session(existing, args), existing.get("end_date"), advanced_id
 
     persisted_connection_id = parent.get("llm_connection_id")
     connection_id = (
@@ -1205,6 +1279,7 @@ def _continue_planned_paper_session(plan: dict, args: argparse.Namespace) -> int
     root_run_id = chain[-1]["id"]
     idempotency_key = _paper_session_idempotency_key(
         root_run_id=root_run_id,
+        start_date=continuation["start_date"],
         execution_date=execution_date,
         tickers=continuation["tickers"],
         benchmark=continuation["benchmark"],
@@ -1226,71 +1301,108 @@ def _continue_planned_paper_session(plan: dict, args: argparse.Namespace) -> int
         idempotency_key=idempotency_key,
         connection_id=connection_id,
     )
-    return 0 if record["status"].get("status") == "completed" else 1
+    sim_id = record.get("sim_id")
+    advanced_id = (
+        sim_id
+        if isinstance(sim_id, int) and not isinstance(sim_id, bool) and sim_id > 0
+        else None
+    )
+    return (0 if record["status"].get("status") == "completed" else 1, continuation["end_date"], advanced_id)
+
+
+MAX_PAPER_SESSION_ADVANCE_ROUNDS = 5
 
 
 def _run_locked_paper_session(args: argparse.Namespace) -> int:
     attempts = max(1, args.max_attempts)
-    prepared_plan: dict | None = None
-    for attempt in range(1, attempts + 1):
-        if prepared_plan is None:
-            try:
-                plan = _paper_session_plan(args)
-                status = plan.get("status")
-                if status in {"already_current", "market_closed", "waiting_for_close"}:
-                    _print_paper_session_wait(plan)
-                    return 0
-                if status not in {"ready", "waiting_for_data"}:
-                    _print_paper_session_wait(plan)
-                    return 1
-                if status == "waiting_for_data":
-                    _fetch_paper_session_data(plan)
+    advanced_rounds = 0
+    while True:
+        prepared_plan: dict | None = None
+        for attempt in range(1, attempts + 1):
+            if prepared_plan is None:
+                try:
                     plan = _paper_session_plan(args)
                     status = plan.get("status")
                     if status in {"already_current", "market_closed", "waiting_for_close"}:
                         _print_paper_session_wait(plan)
                         return 0
-                    if status != "ready":
-                        if attempt < attempts:
-                            print(
-                                f"paper session is still {status or 'unknown'} after cache refresh; retrying",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            if args.retry_delay > 0:
-                                time.sleep(args.retry_delay)
-                            continue
+                    if status not in {"ready", "waiting_for_data"}:
                         _print_paper_session_wait(plan)
                         return 1
-                prepared_plan = plan
+                    if status == "waiting_for_data":
+                        _fetch_paper_session_data(plan)
+                        plan = _paper_session_plan(args)
+                        status = plan.get("status")
+                        if status in {"already_current", "market_closed", "waiting_for_close"}:
+                            _print_paper_session_wait(plan)
+                            return 0
+                        if status != "ready":
+                            if attempt < attempts:
+                                print(
+                                    f"paper session is still {status or 'unknown'} after cache refresh; retrying",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                if args.retry_delay > 0:
+                                    time.sleep(args.retry_delay)
+                                continue
+                            _print_paper_session_wait(plan)
+                            return 1
+                    prepared_plan = plan
+                except Exception as exc:
+                    if not _retryable_paper_session_error(exc) or attempt >= attempts:
+                        raise
+                    print(
+                        f"paper-session preparation attempt {attempt} failed: {exc}; retrying",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if args.retry_delay > 0:
+                        time.sleep(args.retry_delay)
+                    continue
+            try:
+                print(
+                    "paper session ready: "
+                    f"{prepared_plan['session']['signal_date']} -> "
+                    f"{prepared_plan['session']['execution_date']} "
+                    f"({(prepared_plan.get('catch_up') or {}).get('selected_session_count', 1)} session(s))",
+                    flush=True,
+                )
+                code, advanced_to, advanced_run_id = _continue_planned_paper_session(prepared_plan, args)
             except Exception as exc:
                 if not _retryable_paper_session_error(exc) or attempt >= attempts:
                     raise
                 print(
-                    f"paper-session preparation attempt {attempt} failed: {exc}; retrying",
+                    f"paper-session attempt {attempt} failed: {exc}; retrying with the same session identity",
                     file=sys.stderr,
                     flush=True,
                 )
                 if args.retry_delay > 0:
                     time.sleep(args.retry_delay)
                 continue
-        try:
+            if code != 0:
+                return code
+            target_end = (prepared_plan.get("continuation") or {}).get("end_date")
+            if not target_end or not advanced_to or advanced_to >= target_end:
+                return 0
+            advanced_rounds += 1
+            if advanced_rounds >= MAX_PAPER_SESSION_ADVANCE_ROUNDS:
+                print(
+                    f"paper session advanced to {advanced_to} but is short of {target_end}; "
+                    "rerun to continue the catch-up",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 1
             print(
-                f"paper session ready: {prepared_plan['session']['signal_date']} -> {prepared_plan['session']['execution_date']}",
+                f"paper session advanced to {advanced_to}; continuing toward {target_end}",
                 flush=True,
             )
-            return _continue_planned_paper_session(prepared_plan, args)
-        except Exception as exc:
-            if not _retryable_paper_session_error(exc) or attempt >= attempts:
-                raise
-            print(
-                f"paper-session attempt {attempt} failed: {exc}; retrying with the same session identity",
-                file=sys.stderr,
-                flush=True,
-            )
-            if args.retry_delay > 0:
-                time.sleep(args.retry_delay)
-    return 1
+            if advanced_run_id is not None:
+                args.from_run = advanced_run_id
+            break
+        else:
+            return 1
 
 
 def _retryable_paper_session_error(exc: Exception) -> bool:
@@ -1394,6 +1506,11 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--as-of", help="timezone-aware timestamp; defaults to now UTC")
     plan.add_argument("--date", dest="target_date", help="New York target date (YYYY-MM-DD)")
     plan.add_argument("--from-run", type=int, help="require this completed parent run")
+    plan.add_argument(
+        "--max-sessions",
+        type=int,
+        help="stop instead of catching up more than this many closed sessions (default 20, max 250)",
+    )
     plan.add_argument("--json", action="store_true")
     plan.set_defaults(func=cmd_plan)
 
@@ -1404,6 +1521,11 @@ def build_parser() -> argparse.ArgumentParser:
     paper.add_argument("--as-of", help="timezone-aware timestamp; defaults to now UTC")
     paper.add_argument("--date", dest="target_date", help="New York target date (YYYY-MM-DD)")
     paper.add_argument("--from-run", type=int, help="require this completed parent run")
+    paper.add_argument(
+        "--max-sessions",
+        type=int,
+        help="maximum missed XNYS sessions to process in one run (default 20, max 250)",
+    )
     paper.add_argument("--max-attempts", type=int, default=2)
     paper.add_argument("--retry-delay", type=float, default=5.0)
     paper.add_argument("--name")

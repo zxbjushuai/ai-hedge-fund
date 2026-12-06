@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from hedge_fund.data.cache_service import us_sessions
 from hedge_fund.persistence.database import get_session, init_db
 from hedge_fund.persistence.models import (
     CacheCoverage,
@@ -84,9 +85,10 @@ def _seed_prices(
     *,
     missing: tuple[str, ...] = (),
     fetched_hours_ago: int = 0,
+    dates: tuple[str, ...] = (SIGNAL_DATE, EXECUTION_DATE),
 ) -> None:
     with get_session(str(db)) as session:
-        for day in (SIGNAL_DATE, EXECUTION_DATE):
+        for day in dates:
             if day in missing:
                 continue
             session.add(
@@ -108,12 +110,12 @@ def _seed_prices(
                 market="US",
                 ticker=ticker,
                 data_kind="prices",
-                requested_start=SIGNAL_DATE,
-                requested_end=EXECUTION_DATE,
-                actual_start=SIGNAL_DATE,
-                actual_end=EXECUTION_DATE,
-                row_count=2 - len(missing),
-                expected_sessions=2,
+                requested_start=dates[0],
+                requested_end=dates[-1],
+                actual_start=dates[0],
+                actual_end=dates[-1],
+                row_count=len(dates) - len(missing),
+                expected_sessions=len(dates),
                 missing_sessions=len(missing),
                 status="complete",
                 fetched_at=_stamp(fetched_hours_ago),
@@ -169,6 +171,89 @@ def test_plan_ready_uses_parent_close_as_signal_and_next_session_as_execution(tm
         {"ticker": "BBB", "status": "ready", "missing_dates": [], "fetch_start": None, "fetch_end": None, "fetch_force": False},
     ]
     assert plan["next_action"] == "continue"
+
+
+def test_plan_catches_up_all_closed_sessions_in_one_bounded_run(tmp_path):
+    db = tmp_path / "paper.db"
+    _seed_run(db)
+    sessions = us_sessions(SIGNAL_DATE, "2024-01-12")
+    for ticker in ("SPY", "AAA", "BBB"):
+        _seed_prices(db, ticker, dates=tuple(sessions))
+
+    plan = plan_paper_session(
+        str(db),
+        as_of=datetime(2024, 1, 12, 22, 0, tzinfo=timezone.utc),
+        target_date="2024-01-12",
+    )
+
+    expected_sessions = [day for day in sessions if day > SIGNAL_DATE]
+    assert plan["status"] == "ready"
+    assert plan["session"]["execution_date"] == "2024-01-12"
+    assert plan["continuation"]["start_date"] == SIGNAL_DATE
+    assert plan["continuation"]["end_date"] == "2024-01-12"
+    assert plan["data"]["required_start"] == SIGNAL_DATE
+    assert plan["data"]["required_end"] == "2024-01-12"
+    assert plan["data"]["required_sessions"] == sessions
+    assert plan["catch_up"] == {
+        "max_sessions": 20,
+        "eligible_sessions": expected_sessions,
+        "eligible_session_count": 5,
+        "selected_sessions": expected_sessions,
+        "selected_session_count": 5,
+        "pending_session": None,
+        "limit_exceeded": False,
+    }
+
+
+def test_plan_requires_explicit_limit_for_a_long_missed_session_gap(tmp_path):
+    db = tmp_path / "paper.db"
+    _seed_run(db)
+    eligible = [day for day in us_sessions(SIGNAL_DATE, "2024-01-12") if day > SIGNAL_DATE]
+
+    plan = plan_paper_session(
+        str(db),
+        as_of=datetime(2024, 1, 12, 22, 0, tzinfo=timezone.utc),
+        target_date="2024-01-12",
+        max_sessions=2,
+    )
+
+    assert plan["status"] == "catch_up_limit_exceeded"
+    assert plan["next_action"] == "raise_catch_up_limit"
+    assert "2" in plan["reason"]
+    assert "5" in plan["reason"]
+    assert plan["continuation"] is None
+    assert plan["data"]["status"] == "not_checked"
+    assert plan["catch_up"] == {
+        "max_sessions": 2,
+        "eligible_sessions": eligible,
+        "eligible_session_count": 5,
+        "selected_sessions": [],
+        "selected_session_count": 0,
+        "pending_session": None,
+        "limit_exceeded": True,
+    }
+
+
+def test_plan_excludes_an_unclosed_target_session_from_catch_up(tmp_path):
+    db = tmp_path / "paper.db"
+    _seed_run(db)
+    sessions = us_sessions(SIGNAL_DATE, "2024-01-11")
+    for ticker in ("SPY", "AAA", "BBB"):
+        _seed_prices(db, ticker, dates=tuple(sessions))
+
+    plan = plan_paper_session(
+        str(db),
+        as_of=datetime(2024, 1, 12, 17, 0, tzinfo=timezone.utc),
+        target_date="2024-01-12",
+    )
+
+    expected_sessions = [day for day in sessions if day > SIGNAL_DATE]
+    assert plan["status"] == "ready"
+    assert plan["session"]["execution_date"] == "2024-01-11"
+    assert plan["continuation"]["end_date"] == "2024-01-11"
+    assert plan["catch_up"]["selected_sessions"] == expected_sessions
+    assert plan["catch_up"]["pending_session"] == "2024-01-12"
+    assert "2024-01-12" not in plan["data"]["required_sessions"]
 
 
 def test_plan_selects_newest_carryable_completed_run(tmp_path):

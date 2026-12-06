@@ -192,6 +192,7 @@ def sim_paper_session_plan(
     as_of: datetime | None = None,
     target_date: date | None = None,
     parent_run_id: int | None = Query(default=None, gt=0),
+    max_sessions: int = Query(default=20, ge=1, le=250),
 ):
     """Inspect the next carried-book session without starting or fetching."""
     try:
@@ -202,6 +203,7 @@ def sim_paper_session_plan(
             as_of=as_of,
             target_date=target_date,
             parent_run_id=parent_run_id,
+            max_sessions=max_sessions,
         )
     except (LookupError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

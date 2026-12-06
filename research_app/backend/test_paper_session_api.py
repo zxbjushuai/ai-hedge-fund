@@ -24,6 +24,7 @@ def test_paper_session_route_forwards_optional_filters(monkeypatch):
         as_of=datetime(2024, 1, 8, 22, 0, tzinfo=timezone.utc),
         target_date=date(2024, 1, 8),
         parent_run_id=12,
+        max_sessions=25,
     )
 
     assert result == {"status": "ready"}
@@ -32,6 +33,7 @@ def test_paper_session_route_forwards_optional_filters(monkeypatch):
         "as_of": datetime(2024, 1, 8, 22, 0, tzinfo=timezone.utc),
         "target_date": date(2024, 1, 8),
         "parent_run_id": 12,
+        "max_sessions": 25,
     }
 
 

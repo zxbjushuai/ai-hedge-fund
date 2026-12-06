@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -11,6 +11,7 @@ from sqlalchemy import select
 from hedge_fund.data.cache_service import (
     plan_price_fetch,
     us_session_hours,
+    us_session_hours_range,
     us_sessions,
 )
 from hedge_fund.persistence.database import get_session, init_db
@@ -19,6 +20,8 @@ from hedge_fund.simulation.carried import CarrySourceError, load_carried_book
 
 MARKET_TIMEZONE = "America/New_York"
 _NY = ZoneInfo(MARKET_TIMEZONE)
+DEFAULT_MAX_CATCH_UP_SESSIONS = 20
+MAX_CATCH_UP_SESSIONS = 250
 
 
 def _as_utc(value: datetime | None) -> datetime:
@@ -106,6 +109,23 @@ def _next_session(after: date) -> str | None:
     probe_end = date.fromordinal(after.toordinal() + 31)
     sessions = [day for day in us_sessions(after.isoformat(), probe_end.isoformat()) if day > after.isoformat()]
     return sessions[0] if sessions else None
+
+
+def _catch_up_sessions(
+    observed_at: datetime,
+    valuation_date: date,
+    target: date,
+) -> tuple[list[str], list[str], str | None, tuple[datetime, datetime] | None]:
+    """Return eligible closed sessions, all candidates, and the first pending one."""
+    probe_start = (valuation_date + timedelta(days=1)).isoformat()
+    schedule = us_session_hours_range(probe_start, target.isoformat())
+    candidates = [session_date for session_date, _, _ in schedule]
+    eligible: list[str] = []
+    for session_date, open_at, close_at in schedule:
+        if observed_at < close_at:
+            return candidates, eligible, session_date, (open_at, close_at)
+        eligible.append(session_date)
+    return candidates, eligible, None, None
 
 
 def _price_status(
@@ -200,8 +220,13 @@ def plan_paper_session(
     as_of: datetime | None = None,
     target_date: date | str | None = None,
     parent_run_id: int | None = None,
+    max_sessions: int = DEFAULT_MAX_CATCH_UP_SESSIONS,
 ) -> dict:
     """Return the next session plan without writing data or starting a run."""
+    if type(max_sessions) is not int or not 1 <= max_sessions <= MAX_CATCH_UP_SESSIONS:
+        raise ValueError(
+            f"max_sessions must be an integer between 1 and {MAX_CATCH_UP_SESSIONS}"
+        )
     init_db(db_path)
     observed_at = _as_utc(as_of)
     target = _as_date(target_date) or observed_at.astimezone(_NY).date()
@@ -225,6 +250,15 @@ def plan_paper_session(
         },
         "data": _empty_data(),
         "continuation": None,
+        "catch_up": {
+            "max_sessions": max_sessions,
+            "eligible_sessions": [],
+            "eligible_session_count": 0,
+            "selected_sessions": [],
+            "selected_session_count": 0,
+            "pending_session": None,
+            "limit_exceeded": False,
+        },
         "next_action": "create_parent" if blocked_status == "no_parent" else "review_parent",
     }
     if blocked_status is not None:
@@ -238,40 +272,91 @@ def plan_paper_session(
         result["next_action"] = "none"
         return result
 
-    execution_date = _next_session(valuation_date)
-    if execution_date is None:
-        result["status"] = "market_closed"
-        result["reason"] = "no US trading session was found after the parent valuation date"
-        result["next_action"] = "wait_for_market"
-        return result
-
-    session_hours = us_session_hours(execution_date)
-    open_at, close_at = session_hours if session_hours is not None else (None, None)
-    close_iso = close_at.isoformat() if close_at is not None else None
-    execution_day = date.fromisoformat(execution_date)
-    result["session"] = {
-        "signal_date": parent["valuation_date"],
-        "execution_date": execution_date,
-        "valuation_date": execution_date,
-        "market_open": bool(open_at is not None and close_at is not None and open_at <= observed_at < close_at),
-        "market_close_at": close_iso,
-    }
-
-    if execution_day > target:
+    candidates, eligible, pending_session, pending_hours = _catch_up_sessions(
+        observed_at,
+        valuation_date,
+        target,
+    )
+    if not candidates:
+        execution_date = _next_session(target)
+        if execution_date is None:
+            result["status"] = "market_closed"
+            result["reason"] = "no US trading session was found after the parent valuation date"
+            result["next_action"] = "wait_for_market"
+            return result
+        session_hours = us_session_hours(execution_date)
+        open_at, close_at = session_hours if session_hours is not None else (None, None)
+        result["session"] = {
+            "signal_date": parent["valuation_date"],
+            "execution_date": execution_date,
+            "valuation_date": execution_date,
+            "market_open": bool(open_at is not None and close_at is not None and open_at <= observed_at < close_at),
+            "market_close_at": close_at.isoformat() if close_at is not None else None,
+        }
         result["status"] = "market_closed"
         result["reason"] = f"next US trading session is {execution_date}"
         result["next_action"] = "wait_for_market"
         return result
-    if close_at is None:
+
+    if not eligible:
+        execution_date = pending_session or candidates[0]
+        if pending_hours is None:
+            result["status"] = "market_closed"
+            result["reason"] = f"could not resolve the US session close for {execution_date}"
+            result["next_action"] = "wait_for_market"
+            return result
+        open_at, close_at = pending_hours
+        result["session"] = {
+            "signal_date": parent["valuation_date"],
+            "execution_date": execution_date,
+            "valuation_date": execution_date,
+            "market_open": bool(open_at <= observed_at < close_at),
+            "market_close_at": close_at.isoformat(),
+        }
+        result["catch_up"]["pending_session"] = execution_date
+        result["status"] = "waiting_for_close"
+        result["reason"] = f"US market closes at {close_at.isoformat()}"
+        result["next_action"] = "wait_for_close"
+        return result
+
+    result["catch_up"].update(
+        {
+            "eligible_sessions": eligible,
+            "eligible_session_count": len(eligible),
+            "pending_session": pending_session,
+        }
+    )
+    if len(eligible) > max_sessions:
+        result["catch_up"]["limit_exceeded"] = True
+        result["status"] = "catch_up_limit_exceeded"
+        result["reason"] = (
+            f"{len(eligible)} missed sessions exceed max_sessions={max_sessions}; "
+            "rerun with a larger explicit --max-sessions after reviewing cost"
+        )
+        result["next_action"] = "raise_catch_up_limit"
+        return result
+
+    execution_date = eligible[-1]
+    last_hours = us_session_hours(execution_date)
+    if last_hours is None:
         result["status"] = "market_closed"
         result["reason"] = f"could not resolve the US session close for {execution_date}"
         result["next_action"] = "wait_for_market"
         return result
-    if observed_at < close_at:
-        result["status"] = "waiting_for_close"
-        result["reason"] = f"US market closes at {close_iso}"
-        result["next_action"] = "wait_for_close"
-        return result
+    _, close_at = last_hours
+    result["session"] = {
+        "signal_date": parent["valuation_date"],
+        "execution_date": execution_date,
+        "valuation_date": execution_date,
+        "market_open": False,
+        "market_close_at": close_at.isoformat(),
+    }
+    result["catch_up"].update(
+        {
+            "selected_sessions": eligible,
+            "selected_session_count": len(eligible),
+        }
+    )
 
     data = _data_plan(
         db_path,
@@ -294,6 +379,7 @@ def plan_paper_session(
         result["next_action"] = "continue"
     else:
         result["status"] = "waiting_for_data"
-        result["reason"] = f"price cache is {data['status']} for the next session"
+        session_label = "next session" if len(eligible) == 1 else f"{len(eligible)} missed sessions"
+        result["reason"] = f"price cache is {data['status']} for the {session_label}"
         result["next_action"] = "fetch_prices"
     return result

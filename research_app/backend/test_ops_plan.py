@@ -22,6 +22,7 @@ def test_plan_command_prints_json_and_forwards_filters(monkeypatch, capsys):
         as_of="2024-01-08T22:00:00+00:00",
         target_date="2024-01-08",
         from_run=12,
+        max_sessions=None,
         json=True,
     )
 
@@ -61,6 +62,7 @@ def test_plan_command_human_summary_identifies_wait_reason(monkeypatch, capsys):
         as_of=None,
         target_date=None,
         from_run=None,
+        max_sessions=None,
         json=False,
     )
 

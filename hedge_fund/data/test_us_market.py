@@ -7,7 +7,15 @@ import time
 import pandas as pd
 import pytest
 
-from hedge_fund.data.cache_service import fetch_security_data, persist_prices, plan_price_fetch, sync_us_catalog
+from hedge_fund.data.cache_service import (
+    fetch_security_data,
+    persist_prices,
+    plan_price_fetch,
+    sync_us_catalog,
+    us_session_hours,
+    us_session_hours_range,
+    us_sessions,
+)
 from hedge_fund.data.cache_jobs import CacheJobManager
 from hedge_fund.data.errors import MarketDataError
 from hedge_fund.data.market import CatalogSecurity, parse_nasdaq_catalog, yahoo_symbol
@@ -208,6 +216,17 @@ def test_price_plan_supports_dates_before_default_calendar_bounds(tmp_path: Path
     plan = plan_price_fetch(str(tmp_path / "historical.db"), "AAA", "1990-01-02", "1990-01-03")
     assert plan["status"] == "fetch"
     assert plan["fetch_start"] == "1990-01-02"
+
+
+def test_session_hours_range_matches_individual_sessions():
+    sessions = us_sessions("2024-07-01", "2024-07-05")
+    rows = us_session_hours_range("2024-07-01", "2024-07-05")
+
+    assert [row[0] for row in rows] == sessions
+    assert rows == [
+        (day, *us_session_hours(day))  # type: ignore[misc]
+        for day in sessions
+    ]
 
 
 def test_incremental_request_refreshes_a_pre_close_session(tmp_path: Path, monkeypatch):
