@@ -8,5 +8,5 @@
 - [x] 4. Implement catch-up CLI parameters, limit handling, and range-overlap
   duplicate detection.
 - [x] 5. Update the operator runbook and OpenSpec handoff.
-- [ ] 6. Run focused and full backend/frontend verification, self-review, commit,
-  update the backlog, and write the Chinese daily report.
+- [x] 6. Run focused and full backend/frontend verification, self-review, commit
+  (`6e1abae`), update the backlog, and write the Chinese daily report.

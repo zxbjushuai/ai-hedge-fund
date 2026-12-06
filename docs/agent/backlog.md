@@ -44,7 +44,9 @@ and verified in one run. Update status with the date and commit hash.
 Status: open — increment 1 done (2026-12-03, `d35f974`): duplicate-safe
 idempotent continuation; increment 2 done (2026-12-04, `af67188`): read-only
 paper-session planner; increment 3 done (2026-12-05, `89e5069`): locked one-shot
-paper-session workflow. Increments 4-5 remain; still high priority.
+paper-session workflow; increment 5a done (2026-12-06, `6e1abae`): bounded
+missed-session catch-up. Increment 4 and the interrupted-run resume half of
+increment 5 (AIHF-019) remain; still high priority.
 Goal: provide continuous paper trading alongside historical backtesting. On each
 US market trading day, acquire the latest available market data, continue an
 existing simulated account using its prior cash and positions, and show the
@@ -92,11 +94,11 @@ Progress:
   interval would make a normal incremental fetch skip them. It does not fetch,
   submit, schedule, or catch up missed sessions. OpenSpec:
   `openspec/changes/paper-session-planner/`.
-- Known planner limitation from live evidence: parent run 16 is valued
-  2026-08-18 while the New York target was 2026-12-03. The plan correctly
-  reports only the immediate next session (2026-08-19), so a scheduler must not
-  treat this as an up-to-date account until increment 5 adds missed-session
-  catch-up.
+- Increment 5a resolves the live planner limitation: parent run 16 is valued
+  2026-08-18 while the New York target is 2026-12-06. With the default 20-session
+  cap the planner reports `catch_up_limit_exceeded` for the 76 eligible closed
+  sessions; an explicit `--max-sessions 250` selects 2026-08-18 → 2026-12-04 and
+  reports `waiting_for_data` without fetching or submitting.
 - [x] Increment 3 — one-shot opt-in workflow (`89e5069`):
   `aihf_ops.py paper-session` acquires a non-blocking process lock, plans,
   fetches the minimum missing raw-price range, replans, and submits at most one
@@ -110,12 +112,27 @@ Progress:
 - Operational gap from increment 3: a truncated lineage response blocks
   submission until an operator inspects the run; only a date-addressable
   duplicate lookup would remove that interruption.
-- The workflow advances exactly one session; it still does not catch up missed
-  sessions, so do not treat an old parent chain as current.
 - [ ] Increment 4 — daily Web reporting: account value, cash, positions, fills,
   and recorded buy/sell/no-trade reasons with date navigation.
-- [ ] Increment 5 — hardening: missed sessions, interrupted-run resume
-  (AIHF-019), and end-to-end acceptance evidence.
+- [x] Increment 5a — bounded missed-session catch-up (`6e1abae`): planner selects
+  every closed XNYS session from the parent valuation date through the target,
+  defaulting to 20 and capped at 250. One carried-book run spans the selected
+  range with the existing daily T signal / T+1 execution loop. `catch_up`
+  metadata exposes eligible/selected sessions, the first pending session, and a
+  `catch_up_limit_exceeded` fail-closed state checked before any fetch or
+  submission. `plan`/`paper-session` accept `--max-sessions`; the API validates
+  1..250. Duplicate detection uses execution-session overlap, accepts only a
+  direct child of the selected parent as its continuation, and fails closed on
+  an overlapping divergent sibling. A partial in-flight child is monitored,
+  then the workflow replans from it and submits the remainder (at most five
+  advance rounds per invocation). Range-wide session-close lookup uses one
+  calendar, keeping a 76-session plan under 0.2 s. OpenSpec:
+  `openspec/changes/paper-session-catch-up/`.
+- [ ] Increment 5b — interrupted-run resume (AIHF-019) and end-to-end acceptance
+  evidence.
+- Known catch-up gaps: gaps above 250 sessions require a manual workflow change;
+  overlapping divergent branches stop for operator review; a missed session is
+  still not resumed from its last committed cycle.
 
 
 ### AIHF-001 — Daily data + simulation pipeline
