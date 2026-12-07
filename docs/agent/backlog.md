@@ -44,9 +44,10 @@ and verified in one run. Update status with the date and commit hash.
 Status: open — increment 1 done (2026-12-03, `d35f974`): duplicate-safe
 idempotent continuation; increment 2 done (2026-12-04, `af67188`): read-only
 paper-session planner; increment 3 done (2026-12-05, `89e5069`): locked one-shot
-paper-session workflow; increment 5a done (2026-12-06, `6e1abae`): bounded
-missed-session catch-up. Increment 4 and the interrupted-run resume half of
-increment 5 (AIHF-019) remain; still high priority.
+paper-session workflow; increment 4 done (2026-12-07, `202983d`): daily account
+report in the Web UI; increment 5a done (2026-12-06, `6e1abae`): bounded
+missed-session catch-up. The interrupted-run resume half of increment 5
+(AIHF-019) remains; still high priority.
 Goal: provide continuous paper trading alongside historical backtesting. On each
 US market trading day, acquire the latest available market data, continue an
 existing simulated account using its prior cash and positions, and show the
@@ -113,8 +114,17 @@ Progress:
 - Operational gap from increment 3: a truncated lineage response blocks
   submission until an operator inspects the run. Increment 5a still fails closed
   on truncation, even when a direct child is present in the run list.
-- [ ] Increment 4 — daily Web reporting: account value, cash, positions, fills,
-  and recorded buy/sell/no-trade reasons with date navigation.
+- [x] Increment 4 — daily Web reporting (`202983d`): a Daily account report on a
+  simulation result shows account value, cash, invested equity, daily change,
+  positions valued at the execution-day close, orders/fills, and recorded
+  produced-signal reasoning, with previous/next and date-selector navigation.
+  It fetches the cycle audit by `execution_date`, labels the first NAV row as an
+  opening snapshot, keeps values visible without an audit, and only states a
+  no-trade reason the audit can prove (skips, clamps, all-abstained/failed
+  signals, or matched risk-adjusted share targets). The frontend audit service
+  exposes the existing `execution_date` filter; a backend regression test locks
+  it. Remaining gap: no chain-wide timeline across carried-book child runs.
+  OpenSpec: `openspec/changes/daily-account-report/`.
 - [x] Increment 5a — bounded missed-session catch-up (`6e1abae`): planner selects
   every closed XNYS session from the parent valuation date through the target,
   defaulting to 20 and capped at 250. One carried-book run spans the selected
