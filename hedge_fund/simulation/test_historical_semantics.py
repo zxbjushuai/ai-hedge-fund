@@ -405,6 +405,13 @@ capital: 1000
     assert listed is not None
     assert listed["audit_available"] is True
     assert len(listed["items"]) == 2
+    by_execution = list_cycle_audits(
+        sim_id, str(db), execution_date="2024-01-12",
+    )
+    assert by_execution is not None
+    assert [item["execution_date"] for item in by_execution["items"]] == [
+        "2024-01-12"
+    ]
     detail = get_cycle_audit(sim_id, listed["items"][0]["id"], str(db))
     assert detail is not None
     assert detail["record"]["target_weights"]["AAA"] > 0

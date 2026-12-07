@@ -392,6 +392,7 @@ export interface CycleRecordAudit {
   execution_date: string | null;
   universe: string[];
   marks: Record<string, number>;
+  sizing_marks?: Record<string, number>;
   execution_prices: Record<string, number>;
   valuation_prices: Record<string, number>;
   skipped: { ticker: string; reason: string }[];
@@ -657,10 +658,11 @@ export const simulationApi = {
 
   async listCycleAudits(
     simId: number,
-    filters: { date?: string; ticker?: string } = {},
+    filters: { date?: string; execution_date?: string; ticker?: string } = {},
   ): Promise<CycleAuditList> {
     const params = new URLSearchParams();
     if (filters.date) params.set('date', filters.date);
+    if (filters.execution_date) params.set('execution_date', filters.execution_date);
     if (filters.ticker) params.set('ticker', filters.ticker);
     const query = params.toString();
     const res = await fetch(`${API_BASE_URL}/dashboard/sim/${simId}/cycles${query ? `?${query}` : ''}`);

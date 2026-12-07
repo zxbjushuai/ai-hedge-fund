@@ -3,6 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 import { useMemo } from 'react';
 import { DecisionAudit } from './decision-audit';
+import { DailyAccountReport } from './daily-account-report';
 
 interface Props {
   result: SimResult;
@@ -156,6 +157,13 @@ export function SimResults({ result }: Props) {
           </CardContent>
         </Card>
       )}
+
+      <DailyAccountReport
+        simId={result.id}
+        navCurve={result.nav_curve}
+        trades={result.trades}
+        auditAvailable={result.audit_available}
+      />
 
       <Card>
         <CardHeader>
