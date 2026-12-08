@@ -46,8 +46,9 @@ idempotent continuation; increment 2 done (2026-12-04, `af67188`): read-only
 paper-session planner; increment 3 done (2026-12-05, `89e5069`): locked one-shot
 paper-session workflow; increment 4 done (2026-12-07, `202983d`): daily account
 report in the Web UI; increment 5a done (2026-12-06, `6e1abae`): bounded
-missed-session catch-up. The interrupted-run resume half of increment 5
-(AIHF-019) remains; still high priority.
+missed-session catch-up; increment 5b done (2026-12-08, `47ac0e3`):
+interrupted-run resume (AIHF-019). End-to-end scheduled paper-session
+acceptance evidence remains for AIHF-024.
 Goal: provide continuous paper trading alongside historical backtesting. On each
 US market trading day, acquire the latest available market data, continue an
 existing simulated account using its prior cash and positions, and show the
@@ -139,8 +140,8 @@ Progress:
   advance rounds per invocation). Range-wide session-close lookup uses one
   calendar, keeping a 76-session plan under 0.2 s. OpenSpec:
   `openspec/changes/paper-session-catch-up/`.
-- [ ] Increment 5b — interrupted-run resume (AIHF-019) and end-to-end acceptance
-  evidence.
+- [x] Increment 5b — interrupted-run resume (AIHF-019), 2026-12-08,
+  `47ac0e3`. Remaining: end-to-end scheduled paper-session acceptance evidence.
 - Known catch-up gaps: gaps above 250 sessions require a manual workflow change;
   overlapping divergent branches stop for operator review; a missed session is
   still not resumed from its last committed cycle.
@@ -282,7 +283,14 @@ linked (AIHF-023). `carryable` is an optimistic pre-check and preflight remains
 authoritative for NAV/cash consistency.
 
 ### AIHF-019 — Resume interrupted simulation
-Status: open
+Status: done (2026-12-08, `47ac0e3`; backend 526 tests, frontend 58 tests +
+lint/build). A failed run with contiguous committed cycles can be resumed in
+place from its exact persisted book, without a child run or a duplicate opening
+NAV. Resume restores durable persona state, upgrades a failed cycle audit in
+place, rejects duplicate completed cycles/NAV/trades, revalidates the cached
+benchmark calendar, and fails closed when the persisted fee rate or fund-spec
+fingerprint is missing or the current mandate differs. The API exposes
+`POST /dashboard/sim/{sim_id}/resume` and History offers `Resume Sim #N`.
 Goal: resume an interrupted or orphaned run from its last committed cycle with
 its exact book, rather than only starting a child from a completed parent.
 Acceptance: restart-safe recovery with no duplicate trades or NAV points;
