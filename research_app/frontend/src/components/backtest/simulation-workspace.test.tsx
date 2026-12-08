@@ -101,6 +101,30 @@ it('cancels an active run and shows the cooperative cancelling state', async () 
   await screen.findByText('Simulation #42: cancelling');
   expect((screen.getByRole('button', { name: 'Cancelling…' }) as HTMLButtonElement).disabled).toBe(true);
 });
+
+it('resumes a failed run with committed cycles from History', async () => {
+  const failed = completedRun(21, {
+    status: 'failed', final_nav: null, current_day: 2, total_days: 6,
+    resumable: true, error_message: 'provider timeout',
+  });
+  vi.mocked(simulationApi.listSimRuns).mockResolvedValue({ runs: [failed] });
+  vi.mocked(simulationApi.getSimStatus).mockResolvedValue({
+    id: 21, status: 'running', current_day: 3, total_days: 6, final_nav: null,
+    provider: 'test', protocol: null, model: 'small', llm_connection_id: 12,
+    llm_connection_name: 'Test', llm_base_url: null,
+  });
+  vi.spyOn(simulationApi, 'resumeSim').mockResolvedValue({
+    sim_id: 21, status: 'started', resumed_from_cycle: 2,
+  });
+  render(<SimulationWorkspace {...props()} />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'History' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Resume Sim #21' }));
+
+  await waitFor(() => expect(simulationApi.resumeSim).toHaveBeenCalledWith(21));
+  await screen.findByText('Simulation #21: running');
+});
+
 async function configure() {
   fireEvent.click(await screen.findByLabelText('Select AAPL'));
   await waitFor(() => expect((screen.getByLabelText('Start date') as HTMLInputElement).value).toBe(days[0]));

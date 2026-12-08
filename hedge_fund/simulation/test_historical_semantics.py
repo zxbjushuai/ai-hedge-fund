@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 
 from hedge_fund.brokers import SimBroker
 from hedge_fund.brokers.models import Order
@@ -422,7 +421,7 @@ capital: 1000
         nav_count = session.query(SimNavSnapshot).filter_by(sim_run_id=sim_id).count()
         trade_count = session.query(SimTradeLog).filter_by(sim_run_id=sim_id).count()
         payload = session.get(SimCycleRecord, listed["items"][0]["id"]).payload
-    with pytest.raises(IntegrityError):
+    with pytest.raises(ValueError, match="already committed"):
         persist_completed_cycle(
             str(db), sim_id, 1, CycleRecord.model_validate_json(payload), 1000,
         )

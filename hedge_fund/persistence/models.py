@@ -242,6 +242,8 @@ class SimRun(Base):
     start_date: Mapped[str] = mapped_column(String(10), nullable=False)
     end_date: Mapped[str] = mapped_column(String(10), nullable=False)
     initial_capital: Mapped[float] = mapped_column(Float, nullable=False)
+    fee_rate: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    fund_spec_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     carried_from_run_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("sim_run.id", ondelete="SET NULL"), nullable=True, default=None,
@@ -412,6 +414,7 @@ class SimPersonaState(Base):
     valuation_anchor: Mapped[float | None] = mapped_column(Float, nullable=True)
     latest_filing_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     latest_earnings_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    initial_refresh_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     pending_event_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     next_retry_cycle: Mapped[int | None] = mapped_column(Integer, nullable=True)

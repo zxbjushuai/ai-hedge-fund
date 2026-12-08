@@ -53,6 +53,7 @@ class PersonaEventRecord(BaseModel):
     valuation_anchor: float | None = None
     latest_filing_date: str | None = None
     latest_earnings_date: str | None = None
+    initial_refresh_reason: str | None = None
     event_fingerprint: str | None = None
     failure_count: int = 0
     next_retry_cycle: int | None = None

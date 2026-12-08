@@ -9,7 +9,6 @@ from datetime import date, timedelta
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 
 from hedge_fund.data.models import EarningsData, EarningsRecord, FinancialMetrics
 from hedge_fund.fund import FundSpec, PersonaRefreshPolicy
@@ -510,14 +509,71 @@ def test_persona_state_is_persisted_with_cycle_atomically(tmp_path):
         assert state.sim_run_id == sim_id
         assert state.source_signal_date == "2024-01-02"
         assert state.valuation_anchor == 100
+        assert state.initial_refresh_reason == "bootstrap"
         assert json.loads(state.signal_payload)["value"] == signal.value
         assert session.execute(select(SimCorporateAction)).scalar_one().cash_amount == 5
 
-    with pytest.raises(IntegrityError):
+    restored = PersonaSignalEngine(PersonaRefreshPolicy())
+    assert restored.restore_state(str(db), sim_id) == 1
+    restored_state = restored._states[(
+        event.ticker, event.persona, event.model_identity, event.prompt_identity,
+    )]
+    assert restored_state.signal is not None
+    assert restored_state.signal.value == signal.value
+    assert restored_state.source_signal_date == "2024-01-02"
+    assert restored_state.valuation_anchor == 100
+    assert restored_state.initial_refresh_reason == "bootstrap"
+
+    with pytest.raises(ValueError, match="already committed"):
         persist_completed_cycle(str(db), sim_id, 1, record, 1000)
     with get_session(str(db)) as session:
         assert session.query(SimPersonaState).count() == 1
         assert session.query(SimCorporateAction).count() == 1
+
+
+def test_restore_state_keeps_retry_backoff_and_initial_reason(tmp_path):
+    db = tmp_path / "restore-state.db"
+    with get_session(str(db)) as session:
+        run = SimRun(
+            tickers='["AAPL"]', benchmark="SPY", start_date="2024-01-02",
+            end_date="2024-01-03", initial_capital=1000, status="failed",
+        )
+        session.add(run)
+        session.flush()
+        session.add(SimPersonaState(
+            sim_run_id=run.id,
+            ticker="AAPL",
+            persona="buffett",
+            model_identity="event:event-model",
+            prompt_identity="prompt-v1",
+            source_signal_date="2024-01-02",
+            snapshot_hash="snapshot",
+            prompt_key="prompt-key",
+            valuation_anchor=100,
+            latest_filing_date="2024-01-01",
+            latest_earnings_date="2024-01-02",
+            initial_refresh_reason="bootstrap",
+            pending_event_fingerprint="fingerprint",
+            failure_count=2,
+            next_retry_cycle=4,
+            last_failure_category="timeout",
+            last_failure_message="provider timed out",
+        ))
+        session.commit()
+        sim_id = run.id
+
+    engine = PersonaSignalEngine(PersonaRefreshPolicy())
+    assert engine.restore_state(str(db), sim_id) == 1
+    state = engine._states[(
+        "AAPL", "buffett", "event:event-model", "prompt-v1",
+    )]
+    assert state.initial_refresh_reason == "bootstrap"
+    assert state.failure_count == 2
+    assert state.next_retry_cycle == 4
+    assert state.pending_event_fingerprint == "fingerprint"
+    assert state.last_failure is not None
+    assert state.last_failure.category == "timeout"
+    assert state.last_failure.retryable is True
 
 
 def test_concurrent_simulation_engines_do_not_share_persona_state(tmp_path):

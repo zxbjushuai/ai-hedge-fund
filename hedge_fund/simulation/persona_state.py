@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from datetime import date
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from collections.abc import Callable, Generator
 from threading import Event
 
+from sqlalchemy import select
+
 from hedge_fund.data.earnings import earnings_surprise_percent
 from hedge_fund.data.protocol import DataClient
 from hedge_fund.features.snapshot import InsufficientData
 from hedge_fund.fund import PersonaRefreshPolicy
 from hedge_fund.models import FailureDetail, Signal
+from hedge_fund.persistence.database import get_session
+from hedge_fund.persistence.models import SimPersonaState
 from hedge_fund.pipeline.models import PersonaEventRecord
 from hedge_fund.simulation.cancellation import SimulationCancelled
 from hedge_fund.signals.llm_agent import LLMAgent
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -64,6 +71,59 @@ class PersonaSignalEngine:
         self._memo = {}
         self._events = []
         self._order = {}
+
+    def restore_state(self, db_path: str, sim_run_id: int) -> int:
+        """Restore durable persona state before continuing an interrupted run."""
+        with get_session(db_path) as session:
+            rows = session.execute(
+                select(SimPersonaState).where(
+                    SimPersonaState.sim_run_id == sim_run_id,
+                )
+            ).scalars().all()
+        restored = 0
+        for row in rows:
+            signal = None
+            if row.signal_payload:
+                try:
+                    signal = Signal.model_validate_json(row.signal_payload)
+                except ValueError:
+                    logger.warning(
+                        "could not restore persona signal for run %s %s/%s",
+                        sim_run_id, row.ticker, row.persona,
+                    )
+            failure = None
+            if row.last_failure_category and row.last_failure_message:
+                try:
+                    failure = FailureDetail(
+                        category=row.last_failure_category,
+                        message=row.last_failure_message,
+                        retryable=row.next_retry_cycle is not None,
+                    )
+                except ValueError:
+                    failure = None
+            initial_reason = row.initial_refresh_reason
+            if initial_reason is None and signal is None and row.failure_count > 0:
+                # Legacy rows did not persist the first trigger. A failed first
+                # evaluation was normally a bootstrap; keep retry suppression
+                # rather than treating a resumed run as a universe entry.
+                initial_reason = "bootstrap"
+            self._states[(row.ticker, row.persona, row.model_identity,
+                          row.prompt_identity)] = _PersonaState(
+                signal=signal,
+                initial_refresh_reason=initial_reason,
+                source_signal_date=row.source_signal_date,
+                snapshot_hash=row.snapshot_hash,
+                prompt_key=row.prompt_key,
+                valuation_anchor=row.valuation_anchor,
+                latest_filing_date=row.latest_filing_date,
+                latest_earnings_date=row.latest_earnings_date,
+                pending_event_fingerprint=row.pending_event_fingerprint,
+                failure_count=row.failure_count,
+                next_retry_cycle=row.next_retry_cycle,
+                last_failure=failure,
+            )
+            restored += 1
+        return restored
 
     def finish_cycle(self) -> list[PersonaEventRecord]:
         return sorted(self._events, key=lambda event: self._order[
@@ -432,6 +492,7 @@ class PersonaSignalEngine:
             valuation_anchor=state.valuation_anchor,
             latest_filing_date=state.latest_filing_date,
             latest_earnings_date=state.latest_earnings_date,
+            initial_refresh_reason=state.initial_refresh_reason,
             event_fingerprint=fingerprint or state.pending_event_fingerprint,
             failure_count=state.failure_count,
             next_retry_cycle=state.next_retry_cycle,

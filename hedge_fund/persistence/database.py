@@ -57,6 +57,8 @@ def _migrate(engine) -> None:
             "execution_config": "TEXT",
             "carried_from_run_id": "INTEGER",
             "idempotency_key": "VARCHAR(128)",
+            "fee_rate": "FLOAT",
+            "fund_spec_hash": "VARCHAR(64)",
         },
         "sim_nav_snapshot": {
             "benchmark_nav": "FLOAT",
@@ -78,6 +80,9 @@ def _migrate(engine) -> None:
         },
         "sim_cycle_ticker_index": {
             "refresh_failed_count": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "sim_persona_state": {
+            "initial_refresh_reason": "VARCHAR(32)",
         },
     }
     with engine.begin() as conn:

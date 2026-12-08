@@ -75,7 +75,7 @@ class RunObservation:
         with self._lock:
             fields = {key: value for key, value in fields.items() if not key.startswith("_")}
             self.updated = datetime.now(timezone.utc).isoformat()
-            if event == "created":
+            if event in {"created", "resumed"}:
                 self.identity = {k: fields[k] for k in ("connection_id", "provider", "protocol", "model") if k in fields}
             level = "ERROR" if event in {"failed", "simulation_failed"} else (
                 "WARNING" if event in {"request_failed", "parse_failed", "http_attempt_failed"} else "INFO")

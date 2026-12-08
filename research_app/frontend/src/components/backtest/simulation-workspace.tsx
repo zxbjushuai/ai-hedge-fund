@@ -54,6 +54,7 @@ export function SimulationWorkspace({ revision, onRefresh, onData, onProviders, 
   const [pollError, setPollError] = useState('');
   const [pollRevision, setPollRevision] = useState(0);
   const [cancelBusy, setCancelBusy] = useState(false);
+  const [resumeBusy, setResumeBusy] = useState(false);
   const [runs, setRuns] = useState<SimRunSummary[]>([]);
   const [historyError, setHistoryError] = useState('');
   const [historyRevision, setHistoryRevision] = useState(0);
@@ -212,6 +213,20 @@ export function SimulationWorkspace({ revision, onRefresh, onData, onProviders, 
       setPollError(text); setHistoryError(text); setHistoryRevision(value => value + 1);
     } finally { setCancelBusy(false); }
   }
+  async function resumeRun(id: number) {
+    if (resumeBusy) return;
+    setResumeBusy(true); setPollError(''); setHistoryError('');
+    try {
+      const response = await simulationApi.resumeSim(id);
+      setRun({ id: response.sim_id });
+      setTab('running');
+      setPollRevision(value => value + 1);
+      setHistoryRevision(value => value + 1);
+    } catch (err) {
+      const text = `Resume failed: ${message(err)}`;
+      setPollError(text); setHistoryError(text); setHistoryRevision(value => value + 1);
+    } finally { setResumeBusy(false); }
+  }
   function continueRun(source: SimRunSummary) {
     if (!continuationEligible(source)) return;
     setCarriedFrom(source);
@@ -293,7 +308,7 @@ export function SimulationWorkspace({ revision, onRefresh, onData, onProviders, 
       </section>}
     </div>
     <section hidden={tab !== 'history'} className="history-section"><div className="section-heading"><h2>Simulation history</h2><Button variant="outline" onClick={() => setHistoryRevision(value => value + 1)}>Refresh history</Button></div>{historyError && <p role="alert" className="notice error">{historyError}</p>}
-      <div className="table-scroll"><table className="research-table"><thead><tr><th>Run</th><th>Status</th><th>Period / securities</th><th>Connection / model</th><th>Benchmark</th><th>Final NAV</th></tr></thead><tbody>{!runs.length && <tr><td colSpan={6}>No saved simulations yet.</td></tr>}{runs.map(item => <tr key={item.id} data-selected={viewing === item.id}><td><button className="text-link" onClick={() => void viewResult(item.id)}>{item.name || `Sim #${item.id}`}</button><span className="cell-secondary">{lineageControls(item.carried_from_run_id, childrenByParent.get(item.id))}</span></td><td>{item.status}{['running', 'pending', 'cancelling'].includes(item.status) && !running && <Button variant="ghost" onClick={() => { setRun({ id: item.id }); setTab('running'); setPollRevision(value => value + 1); }}>Track</Button>}{['running', 'pending'].includes(item.status) && <Button variant="ghost" disabled={cancelBusy} onClick={() => void cancelRun(item.id)}>Cancel</Button>}{continuationEligible(item) && <Button variant="ghost" onClick={() => continueRun(item)}>Continue Sim #{item.id}</Button>}{item.error_message && item.status !== 'cancelled' && <p className="notice error">{item.error_message}</p>}</td><td>{item.start_date} – {item.end_date}<span className="cell-secondary">{item.tickers.join(', ')}</span></td><td>{item.llm_connection_name || item.provider || 'N/A'}<span className="cell-secondary">{item.model || 'N/A'}</span></td><td>{item.benchmark || 'N/A'}</td><td>{item.final_nav == null ? '—' : item.final_nav.toLocaleString(undefined, { style: 'currency', currency: 'USD' })}</td></tr>)}</tbody></table></div>
+      <div className="table-scroll"><table className="research-table"><thead><tr><th>Run</th><th>Status</th><th>Period / securities</th><th>Connection / model</th><th>Benchmark</th><th>Final NAV</th></tr></thead><tbody>{!runs.length && <tr><td colSpan={6}>No saved simulations yet.</td></tr>}{runs.map(item => <tr key={item.id} data-selected={viewing === item.id}><td><button className="text-link" onClick={() => void viewResult(item.id)}>{item.name || `Sim #${item.id}`}</button><span className="cell-secondary">{lineageControls(item.carried_from_run_id, childrenByParent.get(item.id))}</span></td><td>{item.status}{['running', 'pending', 'cancelling'].includes(item.status) && !running && <Button variant="ghost" onClick={() => { setRun({ id: item.id }); setTab('running'); setPollRevision(value => value + 1); }}>Track</Button>}{['running', 'pending'].includes(item.status) && <Button variant="ghost" disabled={cancelBusy} onClick={() => void cancelRun(item.id)}>Cancel</Button>}{item.resumable && !running && <Button variant="ghost" disabled={resumeBusy} onClick={() => void resumeRun(item.id)}>Resume Sim #{item.id}</Button>}{continuationEligible(item) && <Button variant="ghost" onClick={() => continueRun(item)}>Continue Sim #{item.id}</Button>}{item.error_message && item.status !== 'cancelled' && <p className="notice error">{item.error_message}</p>}</td><td>{item.start_date} – {item.end_date}<span className="cell-secondary">{item.tickers.join(', ')}</span></td><td>{item.llm_connection_name || item.provider || 'N/A'}<span className="cell-secondary">{item.model || 'N/A'}</span></td><td>{item.benchmark || 'N/A'}</td><td>{item.final_nav == null ? '—' : item.final_nav.toLocaleString(undefined, { style: 'currency', currency: 'USD' })}</td></tr>)}</tbody></table></div>
       {resultLoading && <p role="status">Loading result #{viewing}…</p>}{resultError && <p role="alert" className="notice error">{resultError}<Button variant="outline" onClick={() => viewing && void viewResult(viewing)}>Retry result</Button></p>}{lineageLoading && <p role="status" className="quiet">Loading lineage…</p>}{lineageError && <p role="alert" className="notice error">Lineage unavailable: {lineageError}<Button variant="outline" onClick={() => setLineageRevision(value => value + 1)}>Retry lineage</Button></p>}{result && (() => {
         const resolved = lineage?.run_id === result.id ? lineage : null;
         const parentId = resolved ? (resolved.parent?.id ?? result.carried_from_run_id) : result.carried_from_run_id;

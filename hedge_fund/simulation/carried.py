@@ -20,6 +20,7 @@ class CarrySourceError(ValueError):
 class CarriedBook:
     run_id: int
     valuation_date: str
+    cycle_number: int
     nav: float
     cash: float
     positions: dict[str, int]
@@ -82,6 +83,7 @@ def load_carried_book(
         return CarriedBook(
             run_id=source_run_id,
             valuation_date=nav_row.cycle_date,
+            cycle_number=cycle.cycle_number,
             nav=float(nav_row.nav),
             cash=cash,
             positions=positions,

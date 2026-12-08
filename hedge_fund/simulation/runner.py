@@ -15,7 +15,13 @@ from hedge_fund.brokers import SimBroker
 from hedge_fund.data.mock_client import MockDataClient
 from hedge_fund.failures import classify_cycle_failure
 from hedge_fund.features.snapshot import MIN_PERIODS
-from hedge_fund.fund import Fund, PersonaRefreshPolicy, load_spec, normalize_universe
+from hedge_fund.fund import (
+    Fund,
+    PersonaRefreshPolicy,
+    fund_spec_fingerprint,
+    load_spec,
+    normalize_universe,
+)
 from hedge_fund.llm import LLMClient
 from hedge_fund.persistence.database import get_session, init_db
 from hedge_fund.persistence.models import (
@@ -29,6 +35,11 @@ from hedge_fund.simulation.cancellation import SimulationCancelled, SimulationNo
 from hedge_fund.simulation.carried import CarriedBook, load_carried_book
 from hedge_fund.simulation.persona_state import PersonaSignalEngine
 from hedge_fund.simulation.observation import RunObservation
+from hedge_fund.simulation.resume import (
+    ResumeError,
+    ResumePoint,
+    SimulationNotResumable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +330,7 @@ class SimRunner:
         llm: LLMClient | None = None,
         fee_rate: float = 0.001,
         carried_from_run_id: int | None = None,
+        resume_point: ResumePoint | None = None,
     ) -> None:
         self._id = sim_run_id
         self._tickers = tickers
@@ -331,6 +343,7 @@ class SimRunner:
         self._llm = llm
         self._fee_rate = fee_rate
         self._carried_from_run_id = carried_from_run_id
+        self._resume_point = resume_point
         self._thread: threading.Thread | None = None
         self._concurrency = 1
         self.observer = None
@@ -368,9 +381,15 @@ class SimRunner:
         init_db(db_path)
         if type(llm_concurrency) is not int or not 1 <= llm_concurrency <= 8:
             raise ValueError("llm_concurrency must be an integer between 1 and 8")
+        spec_path = Path(fund_spec_path)
+        configured_spec = load_spec(fund_spec_path) if spec_path.exists() else None
         configured_policy = (
-            load_spec(fund_spec_path).persona_refresh
-            if Path(fund_spec_path).exists() else PersonaRefreshPolicy()
+            configured_spec.persona_refresh
+            if configured_spec is not None else PersonaRefreshPolicy()
+        )
+        fund_spec_hash = (
+            fund_spec_fingerprint(configured_spec)
+            if configured_spec is not None else None
         )
         tickers = normalize_universe(tickers)
         benchmark = benchmark.strip().upper()
@@ -423,6 +442,8 @@ class SimRunner:
                 start_date=start_date,
                 end_date=end_date,
                 initial_capital=initial_capital,
+                fee_rate=fee_rate,
+                fund_spec_hash=fund_spec_hash,
                 idempotency_key=idempotency_key,
                 carried_from_run_id=carried_from_run_id,
                 status="pending",
@@ -466,6 +487,151 @@ class SimRunner:
                              execution_config={"llm_concurrency": llm_concurrency,
                                                "preflight": preflight_summary})
         return sim_id
+
+    @classmethod
+    def resume(
+        cls,
+        point: ResumePoint,
+        db_path: str,
+        fund_spec_path: str,
+        llm: LLMClient | None = None,
+    ) -> int:
+        """Attach a new worker to a failed run from its last committed cycle."""
+        init_db(db_path)
+        if not point.fund_spec_hash:
+            raise ResumeError("run has no persisted fund-spec fingerprint")
+        try:
+            current_spec = load_spec(fund_spec_path)
+        except (OSError, ValueError) as exc:
+            raise ResumeError(f"could not load the fund specification: {exc}") from exc
+        if fund_spec_fingerprint(current_spec) != point.fund_spec_hash:
+            raise ResumeError("fund specification changed since the run started")
+        if llm is not None:
+            provider = getattr(llm, "provider", None)
+            protocol = getattr(llm, "protocol", None)
+            model = getattr(llm, "model", None)
+            if point.llm_provider in (None, "none"):
+                raise ResumeError("this run has no persisted LLM client")
+            if provider != point.llm_provider:
+                raise ResumeError(
+                    "persisted LLM provider does not match the injected client"
+                )
+            if (
+                point.llm_protocol is not None
+                and protocol is not None
+                and point.llm_protocol != protocol
+            ):
+                raise ResumeError(
+                    "persisted LLM protocol does not match the injected client"
+                )
+            if point.llm_model not in (None, "none") and model != point.llm_model:
+                raise ResumeError(
+                    "persisted LLM model does not match the injected client"
+                )
+        elif point.llm_provider not in (None, "none"):
+            raise ResumeError("resume requires the persisted LLM client")
+
+        observation = RunObservation(
+            point.run_id,
+            point.llm_concurrency,
+            Path(db_path).resolve().parent / "logs" / "simulations",
+        )
+        claimed = False
+        runner: SimRunner | None = None
+        try:
+            with _LOCK:
+                if _RUNNERS.get(point.run_id) is not None:
+                    raise SimulationNotResumable(
+                        f"simulation {point.run_id} still has an attached worker"
+                    )
+                with get_session(db_path) as session:
+                    updated = session.execute(
+                        update(SimRun)
+                        .where(
+                            SimRun.id == point.run_id,
+                            SimRun.status == "failed",
+                        )
+                        .values(
+                            status="running",
+                            current_day=point.next_cycle_number,
+                            final_nav=None,
+                            completed_at=None,
+                            error_message=None,
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                    if not updated.rowcount:
+                        session.rollback()
+                        current = session.get(SimRun, point.run_id)
+                        if current is None:
+                            raise LookupError(
+                                f"simulation {point.run_id} does not exist"
+                            )
+                        raise SimulationNotResumable(
+                            f"simulation {point.run_id} is {current.status}, not failed"
+                        )
+                    session.commit()
+                claimed = True
+                runner = cls(
+                    sim_run_id=point.run_id,
+                    tickers=list(point.tickers),
+                    start_date=point.start_date,
+                    end_date=point.end_date,
+                    initial_capital=point.initial_capital,
+                    benchmark=point.benchmark,
+                    db_path=db_path,
+                    fund_spec_path=fund_spec_path,
+                    llm=llm,
+                    fee_rate=point.fee_rate,
+                    carried_from_run_id=point.carried_from_run_id,
+                    resume_point=point,
+                )
+                runner._concurrency = point.llm_concurrency
+                runner.observer = observation
+                _RUNNERS[point.run_id] = runner
+                observation.emit(
+                    "resumed",
+                    connection_id=point.llm_connection_id,
+                    provider=point.llm_provider,
+                    protocol=point.llm_protocol,
+                    model=point.llm_model,
+                    resume_from_cycle=point.book.cycle_number,
+                    resume_from_date=point.book.valuation_date,
+                    execution_config={
+                        "llm_concurrency": point.llm_concurrency,
+                        "resume_from_cycle": point.book.cycle_number,
+                    },
+                )
+        except Exception:
+            observation.close()
+            if runner is not None:
+                with _LOCK:
+                    if _RUNNERS.get(point.run_id) is runner:
+                        _RUNNERS.pop(point.run_id, None)
+            if claimed:
+                try:
+                    with get_session(db_path) as session:
+                        session.execute(
+                            update(SimRun)
+                            .where(
+                                SimRun.id == point.run_id,
+                                SimRun.status == "running",
+                            )
+                            .values(
+                                status="failed",
+                                error_message=(
+                                    "Could not attach a resume worker; retry after "
+                                    "checking backend logs."
+                                ),
+                            )
+                            .execution_options(synchronize_session=False)
+                        )
+                        session.commit()
+                except Exception:
+                    logger.exception("could not roll back resume claim for sim %s",
+                                     point.run_id)
+            raise
+        return point.run_id
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -606,6 +772,11 @@ class SimRunner:
             self.observer.phase("simulation_started")
             spec = load_spec(self._fund_spec_path)
             spec = spec.model_copy(deep=True, update={"capital": self._capital})
+            if (
+                self._resume_point is not None
+                and fund_spec_fingerprint(spec) != self._resume_point.fund_spec_hash
+            ):
+                raise ResumeError("fund specification changed since the run started")
             require_earnings = any(m.name == "pead" for s in spec.strategies for m in s.models)
             errors, warnings = validate_cached_data(
                 self._db_path, self._tickers, self._benchmark,
@@ -632,22 +803,40 @@ class SimRunner:
                 self._db_path, self._benchmark, self._start, self._end,
             )
             days = list(benchmark_closes)
+            self._set_total_days(len(days))
             data_client = MockDataClient(self._db_path)
-            carried_book = self._load_carried_book()
-            if carried_book is None:
-                broker = SimBroker(cash=self._capital, fee_rate=self._fee_rate)
-                initial_nav = self._capital
-                initial_cash = self._capital
-                initial_positions: dict[str, int] = {}
+            if self._resume_point is None:
+                carried_book = self._load_carried_book()
+                if carried_book is None:
+                    broker = SimBroker(cash=self._capital, fee_rate=self._fee_rate)
+                    initial_cash = self._capital
+                    initial_positions: dict[str, int] = {}
+                else:
+                    broker = SimBroker(
+                        cash=carried_book.cash,
+                        positions=carried_book.positions,
+                        fee_rate=self._fee_rate,
+                    )
+                    initial_cash = carried_book.cash
+                    initial_positions = carried_book.positions
+                first_cycle_index = 1
+                self._save_nav_snapshot(
+                    get_session(self._db_path), days[0], self._capital,
+                    initial_cash, self._capital - initial_cash, self._capital,
+                    initial_positions,
+                )
+                self._set_progress(1)
             else:
+                point = self._resume_point
+                first_cycle_index = self._resume_start_index(days)
                 broker = SimBroker(
-                    cash=carried_book.cash,
-                    positions=carried_book.positions,
+                    cash=point.book.cash,
+                    positions=point.book.positions,
                     fee_rate=self._fee_rate,
                 )
-                initial_nav = carried_book.nav
-                initial_cash = carried_book.cash
-                initial_positions = carried_book.positions
+                self._set_progress(first_cycle_index)
+            initial_nav = self._capital
+            benchmark_base = benchmark_closes[days[0]]
             fund = Fund(spec, llm=self._llm)  # one immutable client for this run
             persona_engine = PersonaSignalEngine(
                 spec.persona_refresh,
@@ -655,14 +844,15 @@ class SimRunner:
                 self.observer,
                 cancel_event=self._cancel_event,
             )
-            benchmark_base = benchmark_closes[days[0]]
-            self._save_nav_snapshot(
-                get_session(self._db_path), days[0], initial_nav,
-                initial_cash, initial_nav - initial_cash, initial_nav,
-                initial_positions,
-            )
-            self._set_progress(1)
-            for i, day in enumerate(days[1:], start=1):
+            if self._resume_point is not None:
+                restored = persona_engine.restore_state(self._db_path, self._id)
+                logger.info(
+                    "sim %d resumed from cycle %d (%s): restored %d persona states",
+                    self._id, point.book.cycle_number, point.book.valuation_date,
+                    restored,
+                )
+            for i in range(first_cycle_index, len(days)):
+                day = days[i]
                 self._check_cancel()
                 signal_day = days[i - 1]
                 self.observer.phase("cycle_started", cycle_number=i,
@@ -745,6 +935,28 @@ class SimRunner:
             )).scalars().all()
         return ({r.ticker: r.open for r in rows}, {r.ticker: r.close for r in rows})
 
+    def _resume_start_index(self, days: list[str]) -> int:
+        """Map the last committed execution date onto the current calendar."""
+        point = self._resume_point
+        assert point is not None
+        if not days:
+            raise ResumeError("cached benchmark range is empty")
+        if point.opening_date != days[0]:
+            raise ResumeError(
+                "cached benchmark calendar start changed since the run began"
+            )
+        try:
+            last_index = days.index(point.book.valuation_date)
+        except ValueError as exc:
+            raise ResumeError(
+                "last committed execution date is missing from the cached benchmark calendar"
+            ) from exc
+        if last_index != point.book.cycle_number:
+            raise ResumeError(
+                "cached trading calendar shifted before the last committed cycle"
+            )
+        return last_index + 1
+
     def _load_carried_book(self) -> CarriedBook | None:
         if self._carried_from_run_id is None:
             return None
@@ -798,6 +1010,13 @@ class SimRunner:
         finally:
             session.close()
 
+    def _set_total_days(self, total: int) -> None:
+        with get_session(self._db_path) as session:
+            run = session.execute(select(SimRun).where(SimRun.id == self._id)).scalar_one()
+            if run.total_days != total:
+                run.total_days = total
+                session.commit()
+
     def _save_nav_snapshot(
         self,
         session: Session,
@@ -836,6 +1055,7 @@ class SimRunner:
             run2.final_nav = float(nav_row) if nav_row is not None else None
             run2.status = "completed"
             run2.current_day = len(days)
+            run2.total_days = len(days)
             run2.completed_at = datetime.now(timezone.utc).isoformat()
             final_session.commit()
         finally:
@@ -1101,6 +1321,12 @@ def _run_summaries(session: Session, rows: list[SimRun]) -> list[dict]:
                 r.status == "completed"
                 and r.final_nav is not None
                 and valuation_dates.get(r.id) is not None
+                and latest_cycle_payload.get(r.id) is not None
+            ),
+            "resumable": (
+                r.status == "failed"
+                and r.fee_rate is not None
+                and r.fund_spec_hash is not None
                 and latest_cycle_payload.get(r.id) is not None
             ),
             "initial_capital": r.initial_capital,

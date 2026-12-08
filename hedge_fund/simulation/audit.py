@@ -32,28 +32,51 @@ def persist_completed_cycle(
     """Commit audit, ticker indexes, NAV, and fills as one unit."""
     session = get_session(db_path)
     try:
-        row = SimCycleRecord(
-            sim_run_id=sim_run_id,
-            cycle_number=cycle_number,
-            signal_date=record.as_of,
-            execution_date=record.execution_date or record.as_of,
-            status="completed",
-            universe=json.dumps(record.universe),
-            payload=record.model_dump_json(),
-            cash=record.cash,
-            nav=record.nav,
-        )
-        session.add(row)
-        session.flush()
-        for summary in _ticker_summaries(record):
-            session.add(SimCycleTickerIndex(
-                sim_cycle_record_id=row.id,
+        row = session.execute(select(SimCycleRecord).where(
+            SimCycleRecord.sim_run_id == sim_run_id,
+            SimCycleRecord.cycle_number == cycle_number,
+        )).scalar_one_or_none()
+        if row is not None and row.status == "completed":
+            raise ValueError(
+                f"cycle {cycle_number} is already committed for run {sim_run_id}"
+            )
+        if row is None:
+            row = SimCycleRecord(
                 sim_run_id=sim_run_id,
-                **summary,
-            ))
+                cycle_number=cycle_number,
+            )
+            session.add(row)
+        row.signal_date = record.as_of
+        row.execution_date = record.execution_date or record.as_of
+        row.status = "completed"
+        row.universe = json.dumps(record.universe)
+        row.payload = record.model_dump_json()
+        row.error_category = None
+        row.error_message = None
+        row.cash = record.cash
+        row.nav = record.nav
+        session.flush()
+        _upsert_cycle_ticker_index(session, row, _ticker_summaries(record))
+        cycle_date = record.execution_date or record.as_of
+        existing_nav = session.execute(select(SimNavSnapshot.id).where(
+            SimNavSnapshot.sim_run_id == sim_run_id,
+            SimNavSnapshot.cycle_date == cycle_date,
+        ).limit(1)).scalar_one_or_none()
+        if existing_nav is not None:
+            raise ValueError(
+                f"NAV snapshot {cycle_date} is already committed for run {sim_run_id}"
+            )
+        existing_trade = session.execute(select(SimTradeLog.id).where(
+            SimTradeLog.sim_run_id == sim_run_id,
+            SimTradeLog.cycle_date == cycle_date,
+        ).limit(1)).scalar_one_or_none()
+        if existing_trade is not None:
+            raise ValueError(
+                f"trades for {cycle_date} are already committed for run {sim_run_id}"
+            )
         session.add(SimNavSnapshot(
             sim_run_id=sim_run_id,
-            cycle_date=record.execution_date or record.as_of,
+            cycle_date=cycle_date,
             nav=record.nav,
             cash=record.cash,
             equity=record.nav - record.cash,
@@ -73,7 +96,7 @@ def persist_completed_cycle(
                     if fill.total_amount is not None
                     else fill.quantity * fill.price
                 ),
-                cycle_date=record.execution_date or record.as_of,
+                cycle_date=cycle_date,
             ))
         for action in record.corporate_actions:
             session.add(SimCorporateAction(
@@ -108,19 +131,38 @@ def persist_failed_cycle(
 ) -> int:
     failure = classify_cycle_failure(exc)
     with get_session(db_path) as session:
-        row = SimCycleRecord(
-            sim_run_id=sim_run_id,
-            cycle_number=cycle_number,
-            signal_date=signal_date,
-            execution_date=execution_date,
-            status="failed",
-            universe=json.dumps(universe),
-            error_category=failure.category,
-            error_message=failure.message,
-        )
-        session.add(row)
+        row = session.execute(select(SimCycleRecord).where(
+            SimCycleRecord.sim_run_id == sim_run_id,
+            SimCycleRecord.cycle_number == cycle_number,
+        )).scalar_one_or_none()
+        if row is not None and row.status == "completed":
+            raise ValueError(
+                f"cycle {cycle_number} is already committed for run {sim_run_id}"
+            )
+        if row is None:
+            row = SimCycleRecord(
+                sim_run_id=sim_run_id,
+                cycle_number=cycle_number,
+            )
+            session.add(row)
+        row.signal_date = signal_date
+        row.execution_date = execution_date
+        row.status = "failed"
+        row.universe = json.dumps(universe)
+        row.payload = None
+        row.cash = None
+        row.nav = None
+        row.error_category = failure.category
+        row.error_message = failure.message
         session.flush()
+        existing_tickers = set(session.execute(
+            select(SimCycleTickerIndex.ticker).where(
+                SimCycleTickerIndex.sim_cycle_record_id == row.id,
+            )
+        ).scalars().all())
         for ticker in sorted(set(universe)):
+            if ticker in existing_tickers:
+                continue
             session.add(SimCycleTickerIndex(
                 sim_cycle_record_id=row.id,
                 sim_run_id=sim_run_id,
@@ -128,6 +170,44 @@ def persist_failed_cycle(
             ))
         session.commit()
         return row.id
+
+
+def _upsert_cycle_ticker_index(
+    session: Session, row: SimCycleRecord, summaries: list[dict],
+) -> None:
+    """Reconcile compact indexes when a failed cycle attempt is retried."""
+    existing = {
+        item.ticker: item
+        for item in session.execute(
+            select(SimCycleTickerIndex).where(
+                SimCycleTickerIndex.sim_cycle_record_id == row.id,
+            )
+        ).scalars().all()
+    }
+    wanted = {summary["ticker"]: summary for summary in summaries}
+    for ticker, item in existing.items():
+        if ticker in wanted:
+            continue
+        item.produced_count = 0
+        item.neutral_count = 0
+        item.abstained_count = 0
+        item.failed_count = 0
+        item.refresh_failed_count = 0
+        item.target_weight = None
+        item.final_weight = None
+        item.order_count = 0
+        item.fill_count = 0
+    for ticker, summary in wanted.items():
+        item = existing.get(ticker)
+        if item is None:
+            session.add(SimCycleTickerIndex(
+                sim_cycle_record_id=row.id,
+                sim_run_id=row.sim_run_id,
+                **summary,
+            ))
+            continue
+        for key, value in summary.items():
+            setattr(item, key, value)
 
 
 def list_cycle_audits(
@@ -302,6 +382,8 @@ def _upsert_persona_states(
             row.valuation_anchor = event.valuation_anchor
             row.latest_filing_date = event.latest_filing_date
             row.latest_earnings_date = event.latest_earnings_date
+        if event.initial_refresh_reason is not None:
+            row.initial_refresh_reason = event.initial_refresh_reason
         row.pending_event_fingerprint = (
             event.event_fingerprint if event.failure_count > 0 else None
         )

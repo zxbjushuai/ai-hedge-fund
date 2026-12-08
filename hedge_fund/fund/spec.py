@@ -25,6 +25,8 @@ across cycles.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -188,6 +190,18 @@ def normalize_universe(tickers: list[str]) -> list[str]:
     if not universe:
         raise ValueError("universe is empty - a run needs at least one ticker")
     return universe
+
+
+def fund_spec_fingerprint(spec: FundSpec) -> str:
+    """Stable SHA-256 of a mandate's behavioral rules.
+
+    ``capital`` is excluded because a run's effective capital is persisted and
+    validated separately; everything that changes how a run decides and trades
+    (strategies, risk, refresh policy, cadence) is covered.
+    """
+    payload = spec.model_dump(mode="json", exclude={"capital"})
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def load_spec(path: str | Path) -> FundSpec:

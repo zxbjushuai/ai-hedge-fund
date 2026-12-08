@@ -1,9 +1,18 @@
 from __future__ import annotations
+
 import logging
 from datetime import date, datetime
+
 from fastapi import APIRouter, HTTPException, Query
+
+from hedge_fund.simulation.resume import (
+    ResumeError,
+    ResumePoint,
+    SimulationNotResumable,
+)
 from research_app.backend.config import settings
-from .schemas import SimRunRequest, ResolvedSimulationLlm
+
+from .schemas import ResolvedSimulationLlm, SimRunRequest
 
 router = APIRouter(prefix="/dashboard", tags=["simulations"])
 logger = logging.getLogger(__name__)
@@ -12,9 +21,26 @@ _DB_PATH = str(settings.fund_db)
 def _fund_path() -> str:
     return str(settings.fund_spec)
 
+
 def _resolve_simulation_llm(data: SimRunRequest, required: bool):
     """Resolve one immutable client for this request/run."""
-    if data.llm_connection_id is not None:
+    return _resolve_llm(
+        llm_connection_id=data.llm_connection_id,
+        provider=data.provider,
+        model=data.model,
+        required=required,
+    )
+
+
+def _resolve_llm(
+    *,
+    llm_connection_id: int | None,
+    provider: str | None,
+    model: str | None,
+    required: bool,
+):
+    """Resolve a persisted connection or legacy provider/model selection."""
+    if llm_connection_id is not None:
         from research_app.backend.database.connection import SessionLocal
         from research_app.backend.services.llm_provider_service import resolve_connection
         from hedge_fund.llm import LlmProtocol, LlmRuntimeConfig, make_connection_llm
@@ -22,7 +48,7 @@ def _resolve_simulation_llm(data: SimRunRequest, required: bool):
 
         session = SessionLocal()
         try:
-            snapshot = resolve_connection(session, data.llm_connection_id, data.model or "")
+            snapshot = resolve_connection(session, llm_connection_id, model or "")
         finally:
             session.close()
         vendor = get_vendor(snapshot.vendor)
@@ -30,7 +56,7 @@ def _resolve_simulation_llm(data: SimRunRequest, required: bool):
         client = make_connection_llm(LlmRuntimeConfig(
             vendor=snapshot.vendor,
             protocol=LlmProtocol(snapshot.protocol),
-            model=data.model or "",
+            model=model or "",
             base_url=snapshot.base_url,
             api_key=snapshot.api_key,
             session_id=session_id,
@@ -39,14 +65,14 @@ def _resolve_simulation_llm(data: SimRunRequest, required: bool):
             client=client,
             provider=snapshot.vendor,
             protocol=snapshot.protocol,
-            model=data.model or "",
+            model=model or "",
             connection_id=snapshot.id,
             connection_name=snapshot.name,
             base_url=snapshot.base_url,
             session_id=session_id,
         )
 
-    if data.provider is None:
+    if provider is None:
         if not required:
             return None
         from hedge_fund.llm import get_llm
@@ -63,7 +89,7 @@ def _resolve_simulation_llm(data: SimRunRequest, required: bool):
     from hedge_fund.llm import validate_selection
     from hedge_fund.llm.providers import make_llm
 
-    provider, model = validate_selection(data.provider, data.model or "")
+    provider, model = validate_selection(provider, model or "")
     session = SessionLocal()
     try:
         credential = resolve_credential(provider, session)
@@ -76,6 +102,38 @@ def _resolve_simulation_llm(data: SimRunRequest, required: bool):
         protocol=getattr(client, "protocol", None),
         model=model,
     )
+
+
+def _resolve_resume_llm(point: ResumePoint):
+    """Restore the exact persisted LLM identity before attaching a worker."""
+    if point.llm_provider in (None, "none"):
+        return None
+    try:
+        resolved = _resolve_llm(
+            llm_connection_id=point.llm_connection_id,
+            provider=(
+                point.llm_provider
+                if point.llm_connection_id is None
+                else None
+            ),
+            model=point.llm_model,
+            required=True,
+        )
+    except (LookupError, ValueError) as exc:
+        raise ResumeError(f"could not restore persisted LLM client: {exc}") from exc
+    if resolved is None:
+        raise ResumeError("could not restore persisted LLM client")
+    if resolved.provider != point.llm_provider:
+        raise ResumeError("persisted LLM provider no longer matches the run")
+    if (
+        point.llm_protocol is not None
+        and resolved.protocol is not None
+        and point.llm_protocol != resolved.protocol
+    ):
+        raise ResumeError("persisted LLM protocol no longer matches the run")
+    if point.llm_model not in (None, "none") and resolved.model != point.llm_model:
+        raise ResumeError("persisted LLM model no longer matches the run")
+    return resolved
 
 
 def _simulation_preflight(data: SimRunRequest, resolved_llm=None) -> dict:
@@ -337,6 +395,43 @@ def sim_cancel(sim_id: int):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("simulation cancellation failed")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/sim/{sim_id}/resume")
+def sim_resume(sim_id: int):
+    """Resume a failed run from its last committed cycle and exact book."""
+    from hedge_fund.simulation.resume import load_resume_point
+    from hedge_fund.simulation.runner import SimRunner
+
+    try:
+        point = load_resume_point(_DB_PATH, sim_id)
+        resolved = _resolve_resume_llm(point)
+        SimRunner.resume(
+            point,
+            _DB_PATH,
+            _fund_path(),
+            llm=getattr(resolved, "client", None),
+        )
+        runner = SimRunner._get(sim_id)
+        if runner is None:
+            raise HTTPException(status_code=500, detail="failed to attach resume runner")
+        runner.start()
+        return {
+            "sim_id": sim_id,
+            "status": "started",
+            "resumed_from_cycle": point.book.cycle_number,
+        }
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SimulationNotResumable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ResumeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("simulation resume failed")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 

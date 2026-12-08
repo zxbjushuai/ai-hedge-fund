@@ -276,6 +276,12 @@ export interface SimStatus {
   llm_base_url: string | null;
 }
 
+export interface SimResumeResponse {
+  sim_id: number;
+  status: string;
+  resumed_from_cycle: number;
+}
+
 export interface SimActivity {
   available: boolean;
   stage?: string;
@@ -461,6 +467,7 @@ export interface SimRunSummary {
   end_date: string;
   valuation_date?: string | null;
   carryable?: boolean;
+  resumable?: boolean;
   initial_capital: number;
   carried_from_run_id?: number | null;
   benchmark: string | null;
@@ -640,6 +647,12 @@ export const simulationApi = {
 
   async cancelSim(simId: number): Promise<SimStatus> {
     const res = await fetch(`${API_BASE_URL}/dashboard/sim/${simId}/cancel`, { method: 'POST' });
+    await requireOk(res);
+    return res.json();
+  },
+
+  async resumeSim(simId: number): Promise<SimResumeResponse> {
+    const res = await fetch(`${API_BASE_URL}/dashboard/sim/${simId}/resume`, { method: 'POST' });
     await requireOk(res);
     return res.json();
   },
