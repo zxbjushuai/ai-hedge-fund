@@ -1426,6 +1426,15 @@ def _retryable_paper_session_error(exc: Exception) -> bool:
 def cmd_paper_session(args: argparse.Namespace) -> int:
     started_at = datetime.now(timezone.utc)
     started_monotonic = time.monotonic()
+    command = {
+        "as_of": getattr(args, "as_of", None),
+        "target_date": getattr(args, "target_date", None),
+        "from_run": getattr(args, "from_run", None),
+        "max_sessions": getattr(args, "max_sessions", None),
+        "max_attempts": getattr(args, "max_attempts", None),
+        "retry_delay": float(getattr(args, "retry_delay", 0.0)),
+        "name": getattr(args, "name", None),
+    }
     exit_code = 1
     error: str | None = None
     try:
@@ -1451,19 +1460,11 @@ def cmd_paper_session(args: argparse.Namespace) -> int:
                 "exit_code": exit_code,
                 "error": error,
                 "api": API,
-                "command": {
-                    "as_of": getattr(args, "as_of", None),
-                    "target_date": getattr(args, "target_date", None),
-                    "from_run": getattr(args, "from_run", None),
-                    "max_sessions": getattr(args, "max_sessions", None),
-                    "max_attempts": getattr(args, "max_attempts", None),
-                    "retry_delay": float(getattr(args, "retry_delay", 0.0)),
-                    "name": getattr(args, "name", None),
-                },
+                "command": command,
             }
             try:
                 _write_paper_session_status(status_file, payload)
-            except (OSError, ValueError) as exc:
+            except Exception as exc:
                 print(f"warning: could not write paper-session status file: {exc}", file=sys.stderr)
     return exit_code
 

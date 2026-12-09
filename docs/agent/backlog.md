@@ -7,7 +7,7 @@ and verified in one run. Update status with the date and commit hash.
 
 - There is **no scheduled data/simulation timer**. The agent runs
   `scripts/aihf_ops.py` on demand: `fetch`, `backtest`, `simulate`,
-  `cumulative`, `continue`, `analyze`.
+  `paper-session`, `cumulative`, `continue`, `analyze`.
 - `backtest` = historical range for strategy optimization.
 - `cumulative` = interim continuous window from a fixed start (recomputed).
 - `continue` = carried-book daily paper trading from a completed parent run.
@@ -36,19 +36,25 @@ and verified in one run. Update status with the date and commit hash.
 - Simulation lineage is resolved on demand through
   `/dashboard/sim/lineage/{sim_id}` (parent by id, newest 50 children with a
   truncation flag), so chains stay navigable beyond the 50-run history payload.
+- `paper-session --status-file PATH` atomically writes a versioned scheduler
+  outcome (`succeeded`, `busy`, or `failed`) with timestamps, exit code,
+  duration, error summary, API endpoint, and non-secret command inputs. Status
+  write failures are warnings and do not mask the process exit code.
 
 ## P0 — daily pipeline and reliability
 
 
 ### AIHF-024 — Daily continuous paper trading and decision reporting
-Status: open — increment 1 done (2026-12-03, `d35f974`): duplicate-safe
+Status: done (2026-12-09, `2ae429e`; backend 532 tests, frontend 58 tests +
+lint/build) — increment 1 done (2026-12-03, `d35f974`): duplicate-safe
 idempotent continuation; increment 2 done (2026-12-04, `af67188`): read-only
 paper-session planner; increment 3 done (2026-12-05, `89e5069`): locked one-shot
 paper-session workflow; increment 4 done (2026-12-07, `202983d`): daily account
 report in the Web UI; increment 5a done (2026-12-06, `6e1abae`): bounded
 missed-session catch-up; increment 5b done (2026-12-08, `47ac0e3`):
-interrupted-run resume (AIHF-019). End-to-end scheduled paper-session
-acceptance evidence remains for AIHF-024.
+interrupted-run resume (AIHF-019); increment 6 done (2026-12-09, `2ae429e`):
+transient-systemd scheduled acceptance with an atomic status artifact, run 17,
+and an identical rerun that reused run 17 without creating another child.
 Goal: provide continuous paper trading alongside historical backtesting. On each
 US market trading day, acquire the latest available market data, continue an
 existing simulated account using its prior cash and positions, and show the
@@ -141,10 +147,22 @@ Progress:
   calendar, keeping a 76-session plan under 0.2 s. OpenSpec:
   `openspec/changes/paper-session-catch-up/`.
 - [x] Increment 5b — interrupted-run resume (AIHF-019), 2026-12-08,
-  `47ac0e3`. Remaining: end-to-end scheduled paper-session acceptance evidence.
+  `47ac0e3`.
+- [x] Increment 6 — scheduled acceptance (2026-12-09, `2ae429e`): optional
+  `--status-file` writes an atomic scheduler outcome for success, busy, and
+  failure; a transient `systemd-run --user` service (no installed timer) fetched
+  the one-session gap and completed run 17 (2026-08-18 → 2026-08-19,
+  AAPL/MSFT/SPY, one carried-book continuation). Replaying the identical command
+  reused run 17 in 0.093 s and created no run 18; `plan --from-run 17 --date
+  2026-08-19` returned `already_current`. Evidence:
+  `logs/ops/paper-session-acceptance-20261209.json`,
+  `logs/ops/paper-session-acceptance-rerun-20261209.json`, and
+  `logs/ops/20261209-091345-paper-acceptance-20261209.json`. OpenSpec:
+  `openspec/changes/paper-session-scheduler-status/`.
 - Known catch-up gaps: gaps above 250 sessions require a manual workflow change;
   overlapping divergent branches stop for operator review; a missed session is
-  still not resumed from its last committed cycle.
+  still not resumed from its last committed cycle by the scheduled command.
+  The daily report has no chain-wide timeline across carried-book children yet.
 
 
 ### AIHF-001 — Daily data + simulation pipeline

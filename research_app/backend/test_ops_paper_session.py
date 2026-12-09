@@ -179,6 +179,37 @@ def test_paper_session_writes_scheduler_status_file_on_exception(
     assert payload["error"] == "RuntimeError: provider unavailable"
 
 
+def test_paper_session_status_records_the_original_command_inputs(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    status_path = tmp_path / "paper-session.json"
+
+    def advance(args):
+        args.from_run = 99
+        return 0
+
+    monkeypatch.setattr(ops, "_run_locked_paper_session", advance)
+
+    assert ops.cmd_paper_session(_args(status_file=str(status_path), from_run=16)) == 0
+
+    payload = json.loads(status_path.read_text(encoding="utf-8"))
+    assert payload["command"]["from_run"] == 16
+
+
+def test_paper_session_status_write_failure_does_not_mask_success(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ops, "_run_locked_paper_session", lambda args: 0)
+
+    assert ops.cmd_paper_session(
+        _args(status_file="~aihf-no-such-user/status.json")
+    ) == 0
+
+    assert "could not write paper-session status file" in capsys.readouterr().err
+
+
 def test_paper_session_writes_scheduler_status_file_on_lock_contention(
     tmp_path, monkeypatch
 ):
