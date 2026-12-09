@@ -35,6 +35,7 @@ Useful deterministic or constrained invocations:
 .venv/bin/python scripts/aihf_ops.py paper-session --from-run 16
 .venv/bin/python scripts/aihf_ops.py paper-session --max-sessions 40
 .venv/bin/python scripts/aihf_ops.py paper-session --max-attempts 1 --retry-delay 0
+.venv/bin/python scripts/aihf_ops.py paper-session --status-file logs/ops/paper-session-last.json
 ```
 
 ## Exit codes
@@ -44,6 +45,14 @@ Useful deterministic or constrained invocations:
 - `1`: parent/action failure, catch-up limit exceeded, or a terminal
   failed/cancelled child.
 - `75`: another paper-session process holds the lock.
+
+`--status-file PATH` is intended for external schedulers. After the invocation
+finishes, it atomically writes a versioned JSON object with `outcome`
+(`succeeded`, `busy`, or `failed`), `exit_code`, timestamps, duration, the API
+endpoint, and non-secret command inputs. The file is also written when the
+workflow is busy or raises. A status-file write failure is reported as a warning
+and does not mask the real exit code; the existing `logs/ops/*.json` simulation
+record remains the source for run metrics and trades.
 
 Simulation retries reuse the same session idempotency key. A completed or
 in-flight child is replayed/monitored rather than submitted again. A terminal
@@ -75,7 +84,8 @@ stops instead of continuing against a different LLM endpoint.
 An operator may invoke this command from systemd, cron, or another scheduler
 after explicit review. Do not add or enable a timer in the repository without
 that authorization. Ordinary misses up to the configured limit are caught up in
-one run. It still does not resume an interrupted/failed run in place (AIHF-019).
+one run. An interrupted/failed run can be resumed separately through AIHF-019;
+the scheduled catch-up workflow does not silently resume it.
 
 Before enabling a schedule, verify:
 

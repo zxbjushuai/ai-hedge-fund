@@ -1,5 +1,6 @@
 """The one-shot paper-session workflow coordinates plan, cache and continuation."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -67,6 +68,7 @@ def _args(**overrides) -> SimpleNamespace:
         "max_attempts": 2,
         "retry_delay": 0,
         "name": None,
+        "status_file": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -124,6 +126,72 @@ def test_paper_session_returns_success_without_side_effects_when_already_current
 
     assert ops.cmd_paper_session(_args()) == 0
     assert len(calls) == 1
+
+
+def test_paper_session_writes_scheduler_status_file_on_success(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ops, "api", lambda *args, **kwargs: _plan("already_current"))
+    status_path = tmp_path / "reports" / "paper-session.json"
+
+    assert ops.cmd_paper_session(
+        _args(status_file=str(status_path), from_run=16, max_sessions=1)
+    ) == 0
+
+    payload = json.loads(status_path.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == ops.PAPER_SESSION_STATUS_SCHEMA_VERSION
+    assert payload["outcome"] == "succeeded"
+    assert payload["exit_code"] == 0
+    assert payload["error"] is None
+    assert payload["command"] == {
+        "as_of": None,
+        "target_date": None,
+        "from_run": 16,
+        "max_sessions": 1,
+        "max_attempts": 2,
+        "retry_delay": 0.0,
+        "name": None,
+    }
+    assert payload["duration_seconds"] >= 0
+    assert payload["started_at"].endswith("+00:00")
+    assert payload["finished_at"].endswith("+00:00")
+    assert list(status_path.parent.glob(".*.tmp")) == []
+
+
+def test_paper_session_writes_scheduler_status_file_on_exception(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    status_path = tmp_path / "paper-session.json"
+
+    def fail(_args):
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(ops, "_run_locked_paper_session", fail)
+
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        ops.cmd_paper_session(_args(status_file=str(status_path)))
+
+    payload = json.loads(status_path.read_text(encoding="utf-8"))
+    assert payload["outcome"] == "failed"
+    assert payload["exit_code"] == 1
+    assert payload["error"] == "RuntimeError: provider unavailable"
+
+
+def test_paper_session_writes_scheduler_status_file_on_lock_contention(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ops, "OUT_DIR", tmp_path)
+    status_path = tmp_path / "paper-session.json"
+
+    with ops.paper_session_lock():
+        assert ops.cmd_paper_session(_args(status_file=str(status_path))) == 75
+
+    payload = json.loads(status_path.read_text(encoding="utf-8"))
+    assert payload["outcome"] == "busy"
+    assert payload["exit_code"] == 75
+    assert payload["error"] is None
 
 
 def test_paper_session_reports_lock_contention_without_submitting(tmp_path, monkeypatch):
@@ -1009,3 +1077,11 @@ def test_paper_session_parser_accepts_a_catch_up_limit():
     args = ops.build_parser().parse_args(["paper-session", "--max-sessions", "30"])
 
     assert args.max_sessions == 30
+
+
+def test_paper_session_parser_accepts_a_status_file():
+    args = ops.build_parser().parse_args(
+        ["paper-session", "--status-file", "logs/ops/paper-session.json"]
+    )
+
+    assert args.status_file == "logs/ops/paper-session.json"

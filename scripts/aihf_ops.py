@@ -15,7 +15,7 @@ import re
 import sys
 import time
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -52,6 +52,7 @@ MATRIX_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-]{1,10}$")
 MATRIX_TOP_LEVEL_KEYS = {"name", "defaults", "runs"}
 MATRIX_DEFAULT_KEYS = {"connection", "model", "capital", "concurrency", "benchmark"}
 MATRIX_RUN_KEYS = {"name", "tickers", "start", "end"} | MATRIX_DEFAULT_KEYS
+PAPER_SESSION_STATUS_SCHEMA_VERSION = 1
 
 
 class SimulationMonitoringError(RuntimeError):
@@ -1423,12 +1424,60 @@ def _retryable_paper_session_error(exc: Exception) -> bool:
 
 
 def cmd_paper_session(args: argparse.Namespace) -> int:
+    started_at = datetime.now(timezone.utc)
+    started_monotonic = time.monotonic()
+    exit_code = 1
+    error: str | None = None
     try:
-        with paper_session_lock():
-            return _run_locked_paper_session(args)
-    except PaperSessionBusy:
-        print("paper-session workflow is already running", file=sys.stderr)
-        return 75
+        try:
+            with paper_session_lock():
+                exit_code = _run_locked_paper_session(args)
+        except PaperSessionBusy:
+            print("paper-session workflow is already running", file=sys.stderr)
+            exit_code = 75
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        status_file = getattr(args, "status_file", None)
+        if status_file:
+            payload = {
+                "schema_version": PAPER_SESSION_STATUS_SCHEMA_VERSION,
+                "pid": os.getpid(),
+                "started_at": started_at.isoformat(),
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "duration_seconds": round(max(0.0, time.monotonic() - started_monotonic), 3),
+                "outcome": "succeeded" if exit_code == 0 else "busy" if exit_code == 75 else "failed",
+                "exit_code": exit_code,
+                "error": error,
+                "api": API,
+                "command": {
+                    "as_of": getattr(args, "as_of", None),
+                    "target_date": getattr(args, "target_date", None),
+                    "from_run": getattr(args, "from_run", None),
+                    "max_sessions": getattr(args, "max_sessions", None),
+                    "max_attempts": getattr(args, "max_attempts", None),
+                    "retry_delay": float(getattr(args, "retry_delay", 0.0)),
+                    "name": getattr(args, "name", None),
+                },
+            }
+            try:
+                _write_paper_session_status(status_file, payload)
+            except (OSError, ValueError) as exc:
+                print(f"warning: could not write paper-session status file: {exc}", file=sys.stderr)
+    return exit_code
+
+
+def _write_paper_session_status(raw_path: str, payload: dict) -> None:
+    status_path = Path(raw_path).expanduser()
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = status_path.with_name(f".{status_path.name}.{os.getpid()}.tmp")
+    try:
+        temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temp_path, status_path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
 
 
 def add_sim_args(parser: argparse.ArgumentParser) -> None:
@@ -1529,6 +1578,10 @@ def build_parser() -> argparse.ArgumentParser:
     paper.add_argument("--max-attempts", type=int, default=2)
     paper.add_argument("--retry-delay", type=float, default=5.0)
     paper.add_argument("--name")
+    paper.add_argument(
+        "--status-file",
+        help="atomically write the final attempt outcome as JSON for the scheduler",
+    )
     paper.set_defaults(func=cmd_paper_session)
 
     cont = sub.add_parser("continue")
