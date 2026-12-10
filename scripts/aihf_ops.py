@@ -22,6 +22,8 @@ from urllib.parse import quote
 import requests
 from dotenv import load_dotenv
 
+from hedge_fund.simulation.limits import SIMULATION_TICKER_LIMIT
+
 try:
     from scripts import aihf_retention as retention
 except ImportError:  # direct `python scripts/aihf_ops.py` execution
@@ -97,12 +99,12 @@ def load_tickers(raw: str | None) -> list[str]:
     unique = list(dict.fromkeys(tickers))
     if not unique:
         raise SystemExit("no tickers")
-    if len(unique) > 50:
-        print(
-            f"warning: {len(unique)} tickers; the simulation cap is 50, truncating",
-            file=sys.stderr,
+    if len(unique) > SIMULATION_TICKER_LIMIT:
+        raise SystemExit(
+            f"{len(unique)} tickers requested; the limit is "
+            f"{SIMULATION_TICKER_LIMIT}. Narrow the selection instead of "
+            "silently dropping tickers."
         )
-        unique = unique[:50]
     return unique
 
 
@@ -122,8 +124,10 @@ def _matrix_name(value: object, label: str) -> str:
 def _matrix_tickers(value: object, run_name: str) -> list[str]:
     if not isinstance(value, list) or not value:
         raise ValueError(f"run {run_name!r}: tickers must be a non-empty list")
-    if len(value) > 50:
-        raise ValueError(f"run {run_name!r}: more than 50 tickers are not supported")
+    if len(value) > SIMULATION_TICKER_LIMIT:
+        raise ValueError(
+            f"run {run_name!r}: more than {SIMULATION_TICKER_LIMIT} tickers are not supported"
+        )
     tickers: list[str] = []
     for raw in value:
         ticker = _matrix_string(raw, f"run {run_name!r} ticker").upper()

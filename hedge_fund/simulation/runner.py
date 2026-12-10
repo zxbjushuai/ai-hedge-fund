@@ -17,24 +17,33 @@ from hedge_fund.failures import classify_cycle_failure
 from hedge_fund.features.snapshot import MIN_PERIODS
 from hedge_fund.fund import (
     Fund,
-    PersonaRefreshPolicy,
     fund_spec_fingerprint,
     load_spec,
     normalize_universe,
+    PersonaRefreshPolicy,
 )
 from hedge_fund.llm import LLMClient
 from hedge_fund.persistence.database import get_session, init_db
 from hedge_fund.persistence.models import (
-    EarningsCache, MetricsCache, PriceCache, SimCycleRecord,
-    SimNavSnapshot, SimRun, SimTradeLog,
+    EarningsCache,
+    MetricsCache,
+    PriceCache,
+    SimCycleRecord,
+    SimNavSnapshot,
+    SimRun,
+    SimTradeLog,
 )
 from hedge_fund.pipeline import run_cycle
 from hedge_fund.pipeline.models import CorporateActionRecord
 from hedge_fund.simulation.audit import persist_completed_cycle, persist_failed_cycle
-from hedge_fund.simulation.cancellation import SimulationCancelled, SimulationNotCancellable
+from hedge_fund.simulation.cancellation import (
+    SimulationCancelled,
+    SimulationNotCancellable,
+)
 from hedge_fund.simulation.carried import CarriedBook, load_carried_book
-from hedge_fund.simulation.persona_state import PersonaSignalEngine
+from hedge_fund.simulation.limits import SIMULATION_TICKER_LIMIT
 from hedge_fund.simulation.observation import RunObservation
+from hedge_fund.simulation.persona_state import PersonaSignalEngine
 from hedge_fund.simulation.resume import (
     ResumeError,
     ResumePoint,
@@ -378,6 +387,12 @@ class SimRunner:
         idempotency_key: str | None = None,
     ) -> int:
         """Create a SimRun row and return its id. Call start() to run."""
+        tickers = normalize_universe(tickers)
+        if len(tickers) > SIMULATION_TICKER_LIMIT:
+            raise ValueError(
+                f"simulation supports at most {SIMULATION_TICKER_LIMIT} tickers; "
+                f"received {len(tickers)}"
+            )
         init_db(db_path)
         if type(llm_concurrency) is not int or not 1 <= llm_concurrency <= 8:
             raise ValueError("llm_concurrency must be an integer between 1 and 8")
@@ -391,7 +406,6 @@ class SimRunner:
             fund_spec_fingerprint(configured_spec)
             if configured_spec is not None else None
         )
-        tickers = normalize_universe(tickers)
         benchmark = benchmark.strip().upper()
         if not benchmark:
             raise ValueError("benchmark is empty")

@@ -226,6 +226,7 @@ it('keeps an active run when hidden and does not resubmit on return', async () =
 
 it('passes selected tickers and user dates to Data without fetching', async () => {
   const initial = props(); render(<SimulationWorkspace {...initial} />); await configure();
+  expect(screen.getByText('1 / 100 securities selected')).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Start date'), { target: { value: days[1] } });
   fireEvent.click(screen.getByRole('button', { name: 'Open Data' }));
   expect(initial.onData).toHaveBeenCalledWith(expect.objectContaining({ tickers: ['AAPL'], benchmark: 'SPY', start: days[1], end: days[3] }));

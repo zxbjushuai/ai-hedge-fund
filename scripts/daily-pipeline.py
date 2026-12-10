@@ -15,6 +15,8 @@ from pathlib import Path
 
 import requests
 
+from hedge_fund.simulation.limits import SIMULATION_TICKER_LIMIT
+
 API = os.environ.get("AIHF_API", "http://127.0.0.1:8000")
 REPO = Path(__file__).resolve().parents[1]
 UNIVERSE = Path(
@@ -39,16 +41,23 @@ def today() -> date:
 def load_universe() -> list[str]:
     override = os.environ.get("AIHF_TICKERS", "").strip()
     if override:
-        return list(dict.fromkeys(t.strip().upper() for t in override.split(",") if t.strip()))
-    tickers = [
-        line.strip().upper()
-        for line in UNIVERSE.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.startswith("#")
-    ]
+        tickers = [ticker.strip().upper() for ticker in override.split(",") if ticker.strip()]
+    else:
+        tickers = [
+            line.strip().upper()
+            for line in UNIVERSE.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
     unique = list(dict.fromkeys(tickers))
     if not unique:
         raise SystemExit("universe is empty: " + str(UNIVERSE))
-    return unique[:50]
+    if len(unique) > SIMULATION_TICKER_LIMIT:
+        raise SystemExit(
+            f"{len(unique)} tickers requested; the limit is "
+            f"{SIMULATION_TICKER_LIMIT}. Narrow the universe instead of "
+            "silently dropping tickers."
+        )
+    return unique
 
 
 def api(method: str, path: str, payload: dict | None = None) -> dict:

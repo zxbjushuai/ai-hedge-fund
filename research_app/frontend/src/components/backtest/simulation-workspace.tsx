@@ -10,6 +10,7 @@ import { SimResults } from './sim-results';
 import { SimActivityView } from './sim-activity';
 import { RuntimeStatusPanel } from './runtime-status';
 import { isVisibleLlmConnection } from '@/lib/llm-connection-policy';
+import { SIMULATION_TICKER_LIMIT } from '@/lib/simulation-limits';
 
 export type DataIntent = { tickers: string[]; benchmark: string; start: string; end: string; id: number };
 function message(error: unknown) {
@@ -182,6 +183,7 @@ export function SimulationWorkspace({ revision, onRefresh, onData, onProviders, 
     ...(!availableModel ? ['Select an available connection and model.'] : []),
     ...(missing.length ? [`Missing price cache: ${missing.join(', ')}.`] : []),
     ...(carriedUniverseMismatch || carriedBenchmarkMismatch ? ['A continued run must keep its parent universe and benchmark.'] : []),
+    ...(tickers.length > SIMULATION_TICKER_LIMIT ? [`Select at most ${SIMULATION_TICKER_LIMIT} securities.`] : []),
   ];
   const canReview = detailsReady && !inventoryLoading && !inventoryError && !formErrors.length && !locked;
   const openData = () => onData({ tickers, benchmark, start, end, id: Date.now() });
@@ -286,7 +288,7 @@ export function SimulationWorkspace({ revision, onRefresh, onData, onProviders, 
         <div className="coverage-status"><span>{detailsReady ? 'Coverage loaded' : `Checking coverage: ${loaded.key === detailKey ? loaded.count : 0} / ${JSON.parse(selection).length}`}</span><Button variant="ghost" disabled={locked} onClick={onRefresh}>Refresh cached data</Button></div>
         {detailErrors.length > 0 && <div role="alert" className="notice error">{detailErrors.map(item => <p key={item}>{item}</p>)}<Button variant="outline" disabled={locked} onClick={onRefresh}>Retry coverage</Button><Button variant="ghost" onClick={openData}>Prepare data</Button></div>}
         {detailsReady && <CoverageTimeline tickers={tickers} benchmark={benchmark} details={details} range={{ start, end }} disabled={locked || !!carriedFrom} onCommon={() => { if (analysis.common) { dateTouched.current = true; setStart(analysis.common.start); setEnd(analysis.common.end); } }} />}
-      </div><aside className="configuration-panel"><h2>Run configuration</h2><p className="quiet">{tickers.length} securities selected</p>
+      </div><aside className="configuration-panel"><h2>Run configuration</h2><p className="quiet">{tickers.length} / {SIMULATION_TICKER_LIMIT} securities selected</p>
         <fieldset disabled={locked} className="config-fields"><label>Benchmark<input list="cached-benchmarks" disabled={!!carriedFrom} value={benchmark} onChange={e => setBenchmark(e.target.value.trim().toUpperCase())} /></label><datalist id="cached-benchmarks">{Object.entries(inventory).filter(([, item]) => item.prices?.count).map(([ticker]) => <option key={ticker} value={ticker} />)}</datalist><p className="quiet">Trading calendar and total-return comparison. Not traded unless selected.</p>
           <label>Start date<Input type="date" disabled={!!carriedFrom} min={benchmarkDays[0]} max={benchmarkDays.at(-1)} value={start} onChange={e => { dateTouched.current = true; setStart(e.target.value); }} /></label>
           <label>End date<Input type="date" min={benchmarkDays[0]} max={benchmarkDays.at(-1)} value={end} onChange={e => { dateTouched.current = true; setEnd(e.target.value); }} /></label>

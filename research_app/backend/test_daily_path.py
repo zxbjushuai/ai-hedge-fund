@@ -9,8 +9,9 @@ from pathlib import Path
 from hedge_fund.data.cache_service import sync_us_catalog
 from hedge_fund.data.market import CatalogSecurity, USMarketDataAdapter
 from hedge_fund.data.models import Price
-from hedge_fund.persistence.database import get_session
+from hedge_fund.persistence.database import get_session, init_db
 from hedge_fund.persistence.models import CacheCoverage, PriceCache
+from hedge_fund.simulation.runner import get_sim_result, SimRunner
 from research_app.backend.routes import cache, schemas, securities, simulations
 
 DAYS = {
@@ -171,3 +172,69 @@ def test_catalog_cache_preflight_run_and_result(tmp_path: Path, monkeypatch):
     assert {trade["ticker"] for trade in result["trades"]} == {"AAA"}
     assert result["trades"][0]["price"] == 13.0
     assert result["audit_available"] is True
+
+
+def test_engine_runs_one_hundred_cached_tickers_without_an_llm(tmp_path: Path):
+    db = tmp_path / "hundred-tickers.db"
+    spec_path = tmp_path / "fund.yaml"
+    _write_spec(spec_path)
+    tickers = [f"T{index:03d}" for index in range(100)]
+    days = ["2024-01-10", "2024-01-11", "2024-01-12", "2024-01-16"]
+
+    init_db(str(db))
+    with get_session(str(db)) as session:
+        for day_index, day in enumerate(days):
+            session.add(
+                PriceCache(
+                    ticker="SPY",
+                    date=day,
+                    open=100.0 + day_index,
+                    high=100.0 + day_index,
+                    low=100.0 + day_index,
+                    close=100.0 + day_index,
+                    adjusted_close=100.0 + day_index,
+                    volume=10_000,
+                    source="test",
+                    price_mode="raw",
+                )
+            )
+            for ticker_index, ticker in enumerate(tickers):
+                price = 10.0 + ticker_index / 100 + day_index * 0.1
+                session.add(
+                    PriceCache(
+                        ticker=ticker,
+                        date=day,
+                        open=price,
+                        high=price,
+                        low=price,
+                        close=price,
+                        adjusted_close=price,
+                        volume=10_000,
+                        source="test",
+                        price_mode="raw",
+                    )
+                )
+        session.commit()
+
+    sim_id = SimRunner.create(
+        tickers=tickers,
+        start_date=days[0],
+        end_date=days[-1],
+        initial_capital=1_000_000,
+        db_path=str(db),
+        fund_spec_path=str(spec_path),
+        name="hundred-tickers",
+    )
+    SimRunner._get(sim_id).start()
+    deadline = time.monotonic() + 15.0
+    while True:
+        result = get_sim_result(sim_id, str(db))
+        if result and result["status"] in {"completed", "failed"}:
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"100-ticker simulation did not finish: {result}")
+        time.sleep(0.01)
+
+    assert result["status"] == "completed", result
+    assert result["tickers"] == tickers
+    assert len(result["nav_curve"]) == len(days)

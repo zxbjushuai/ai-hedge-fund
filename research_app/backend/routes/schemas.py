@@ -1,9 +1,15 @@
 from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import date
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+
+from pydantic import BaseModel, Field, field_validator, model_validator, SecretStr
+
+from hedge_fund.simulation.limits import SIMULATION_TICKER_LIMIT
+
+
 class CacheFetchRequest(BaseModel):
-    tickers: list[str] = Field(min_length=1, max_length=50)
+    tickers: list[str] = Field(min_length=1, max_length=SIMULATION_TICKER_LIMIT)
     benchmark: str = "SPY"
     start_date: date
     end_date: date

@@ -119,8 +119,8 @@ def test_load_matrix_spec_merges_defaults_and_applies_run_overrides(tmp_path: Pa
             "start must be on or before",
         ),
         (
-            [{"name": "too-many", "tickers": [f"T{i}" for i in range(51)], "start": "2024-01-02", "end": "2024-01-31"}],
-            "more than 50 tickers",
+            [{"name": "too-many", "tickers": [f"T{i}" for i in range(101)], "start": "2024-01-02", "end": "2024-01-31"}],
+            "more than 100 tickers",
         ),
         (
             [{"name": "typo", "tickers": ["AAPL"], "start": "2024-01-02", "end": "2024-01-31", "captial": 1}],

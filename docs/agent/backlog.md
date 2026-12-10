@@ -268,10 +268,13 @@ Follow-up: `--apply` consumes a saved, reviewed plan and revalidates each file, 
 
 ## P2 — scale and features
 
-### AIHF-010 — Raise the 50-ticker simulation cap
-Status: open
+### AIHF-010 — Raise the simulation ticker cap
+Status: done (2026-12-10, commit pending; backend 538 tests, frontend 60 tests + lint/build). Raises the shared simulation limit to 100 tickers across the API schema, engine, ops CLI/matrix parser, legacy daily-pipeline loader, and Web selector. Over-limit requests now fail explicitly instead of being silently truncated. A deterministic 100-ticker no-LLM run completes in the backend suite; the existing preflight and `confirm_cost` gate remain the cost-control boundary for larger universes.
 Goal: support larger universes with batching and cost controls.
 Acceptance: schema/engine/UI updated; performance measured; tests.
+Follow-up: 100 is a bounded increase, not an unbounded universe. Raising it
+again requires a new runtime, memory, and LLM-cost review; cache jobs retain
+their separate larger batched selection path.
 
 ### AIHF-011 — Universe screening
 Status: open
